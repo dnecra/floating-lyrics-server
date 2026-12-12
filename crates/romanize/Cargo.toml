@@ -1,0 +1,28 @@
+[package]
+name = "romanize"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Language detection and Japanese/Chinese/Korean romanization"
+
+[features]
+default = []
+# Japanese: lindera + IPADIC (downloads its dictionary at build time)
+ja = ["dep:lindera"]
+# Chinese: lindera + CC-CEDICT hybrid plus the char-level pinyin crate
+zh = ["dep:lindera", "dep:pinyin"]
+# Language detection: lingua
+detect = ["dep:lingua"]
+
+[dependencies]
+lyrics-core = { path = "../lyrics-core" }
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+lindera = { version = "7.4", optional = true, default-features = false }
+pinyin = { version = "0.11", optional = true }
+lingua = { version = "1.8", optional = true }
+
+[dev-dependencies]
+tokio.workspace = true

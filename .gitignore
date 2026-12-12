@@ -1,0 +1,4 @@
+/target
+/tools/parity/.oracle-*.tmp.js
+*.7z
+*.zip

@@ -1,0 +1,92 @@
+# lyrics-server-rust
+
+Rust port of the Node `lyric-server` + C# SMTC helper + JS romanization stack.
+See `../plan.md` for the full design and the compatibility contract.
+
+## Workspace
+
+```
+Cargo.toml                 workspace
+crates/
+  lyric-server/            bin: axum HTTP + WebSocket, song state, static files,
+                           image proxy, config, logger wiring
+  lyrics-core/             lib: LRC/text/matching/providers/caches/pipeline
+  romanize/                lib: detection + ja/zh/ko romanization
+  smtc/                    lib: media source (Windows / replay / mock / stub)
+                           + smtc-dump bin
+scripts/package.ps1        release build + 7z packaging
+tools/parity/              Node oracle / conformance tooling (dev only)
+```
+
+## Build and test
+
+```powershell
+cargo build --workspace
+cargo test --workspace
+```
+
+Optional romanization backends are cargo features (heavy dependencies stay out
+of the default build):
+
+```powershell
+cargo test -p romanize --features detect   # lingua language detection
+cargo build -p romanize --features ja      # lindera + IPADIC (downloads dictionary)
+cargo build -p romanize --features zh      # lindera + CC-CEDICT + pinyin
+```
+
+Korean romanization is in-tree and always available.
+
+## Run
+
+```powershell
+cargo run -p lyric-server
+```
+
+Environment variables keep the Node names and defaults: `PORT`, `HOST`,
+`PUBLIC_DIR`, `LYRICS_DIR`, `IMAGE_*`, `MUSIXMATCH_*`,
+`TRANSLATION_INMEMORY_MAX_ENTRIES`, `ROMANIZATION_INMEMORY_MAX_ENTRIES`.
+Test-only overrides: `LRCLIB_BASE_URL`, `MUSIXMATCH_BASE_URL`,
+`TRANSLATE_BASE_URL`, `SMTC_SOURCE` (`replay:<file.ndjson>`, `mock`, `stub`).
+
+`SMTC_HELPER_PATH`, the romanization unload/GC variables, `SMTC_MIN_ARTWORK_PX`,
+`LYRICS_CACHE_HIT_TTL` and `MAX_RECENT_LYRICS_CACHE_HITS` are accepted and
+ignored (the helper process and JS module unloading no longer exist).
+
+## Behaviour notes
+
+- API routes, JSON shapes, WebSocket messages, cache file formats and the
+  static-file semantics follow the Node implementation.
+- The C# helper's SMTC polling is in-process (`smtc` crate); the NDJSON pipe,
+  `%TEMP%` extraction and reconnect supervisor are gone.
+- `videoId` hashing (SHA-1 over `sourceApp\ntitle\nartist\nalbum`), Jaro-Winkler
+  over UTF-16 units and the non-transitive V8 sort are reproduced explicitly.
+- Quirk fixes enabled: path traversal via `videoId` is rejected, in-flight
+  waiter failures return the same 404, and romanization/translation cache
+  entries record a source hash.
+- The image proxy stays open by default; set `IMAGE_PROXY_BLOCK_PRIVATE=1` to
+  block private address literals.
+
+## Status / remaining work
+
+Implemented and unit-tested: song-state machine, HTTP/WS server, static file
+serving (ETag/304/compression), image proxy cache, LRC/text/matching helpers,
+LRCLIB + Musixmatch clients (with end-to-end mock tests), translation batching,
+disk caches, and the lyrics pipeline. A Node-vs-Rust differential oracle
+(`tools/parity/oracle.js`, 3000 generated cases) passes for the pure matching,
+LRC, cache-normalisation and number-parsing functions.
+
+Implemented with exhaustive verification: Korean romanization (61k cases, 0
+mismatches against es-hangul).
+
+Implemented and smoke-tested live on this machine: the in-process Windows SMTC
+source (`cargo test -p smtc -- --ignored`, `smtc-dump`).
+
+Still open (all require a real machine / network):
+- Windows SMTC shadow run against the C# helper (plan T7), Spotify/Chrome/Edge/
+  foobar2000/dual-player scenarios.
+- Romanization parity reports (T6): Japanese/Chinese diff review; the
+  `ja`/`zh` feature builds need the lindera dictionary mirror from plan §6.
+- Full T1-T5/T8 conformance and soak suites, and recording real upstream
+  responses (T4).
+- Package size decision (D5: default release exe measured at ~9 MB) and the
+  final `.7z` artifact.

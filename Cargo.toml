@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lyric-server",
+    "crates/lyrics-core",
+    "crates/romanize",
+    "crates/smtc",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+sha1 = "0.10"
+base64 = "0.22"
+httpdate = "1"
+url = "2"
+futures = "0.3"
+parking_lot = "0.12"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+
+# Panics must be catchable: the SMTC source thread supervises/restarts itself.
+[profile.release]
+panic = "unwind"
+
