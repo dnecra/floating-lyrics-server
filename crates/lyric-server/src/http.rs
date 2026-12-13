@@ -32,7 +32,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/image-proxy", get(api_image_proxy))
         .route("/lyrics", get(lyrics_page))
-        .route("/", get(root_redirect))
         .route("/ws", get(ws_handler))
         .route("/ws/{*rest}", get(ws_handler))
         .fallback(fallback)
@@ -348,14 +347,6 @@ async fn lyrics_page(State(state): State<Arc<AppState>>) -> Response {
             text_response("Error loading lyrics page", StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
-}
-
-async fn root_redirect() -> Response {
-    Response::builder()
-        .status(StatusCode::FOUND)
-        .header(header::LOCATION, "/lyrics")
-        .body(Body::empty())
-        .unwrap_or_else(|_| StatusCode::FOUND.into_response())
 }
 
 async fn fallback(

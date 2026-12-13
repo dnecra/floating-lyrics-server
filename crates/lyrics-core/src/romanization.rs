@@ -1,5 +1,5 @@
 //! Romanization pipeline glue. The actual language engines live in the
-//! `romanize` crate and are injected through the [`Romanizer`] trait.
+//! `lyrics-romanize` crate and are injected through the [`Romanizer`] trait.
 
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use crate::lrc::{normalize_lyrics_data_for_cache, normalize_wrapped_text, parse_synced_lyrics_for_romanization, SyncedLine};
 use crate::text::{has_chinese, has_japanese, has_korean};
 
-/// Pluggable romanization backend (implemented by the `romanize` crate).
+/// Pluggable romanization backend (implemented by the `lyrics-romanize` crate).
 pub trait Romanizer: Send + Sync {
     fn detect_language(&self, text: &str) -> Option<String>;
     fn romanize_japanese(&self, text: &str) -> Option<String>;

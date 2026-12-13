@@ -503,7 +503,7 @@ impl Pipeline {
         if cached.is_none() {
             cached = self.lyrics_cache.load(video_id).await;
         }
-        let mut cached_fallback: Option<Value> = None;
+        let mut cached_fallback: Option<Arc<Value>> = None;
         if let Some(entry) = cached {
             let data = entry.get("data").cloned().unwrap_or(Value::Null);
             let has_synced_in_cache = has_synced_lyrics(&data);
@@ -751,9 +751,17 @@ impl Pipeline {
             );
             return None;
         }
-        let entry = lyrics_cache_entry(&data, &provider, matched_candidate.as_deref());
-        self.lyrics_cache.memory_set(video_id, entry.clone());
-        if let Err(error) = self.lyrics_cache.save(video_id, &entry).await {
+        let entry = Arc::new(lyrics_cache_entry(
+            video_id,
+            &data,
+            &provider,
+            matched_candidate.as_deref(),
+        ));
+        if let Err(error) = self
+            .lyrics_cache
+            .save(video_id, artist, title, entry)
+            .await
+        {
             eprintln!("[LYRICS-CACHE] Error saving cache after set: {error}");
         }
         crate::log::log_event(
@@ -937,9 +945,17 @@ impl Pipeline {
         }
 
         let provider = get_lyrics_provider(&[Some(&data)]);
-        let entry = lyrics_cache_entry(&data, &provider, matched_candidate.as_deref());
-        self.lyrics_cache.memory_set(video_id, entry.clone());
-        if let Err(error) = self.lyrics_cache.save(video_id, &entry).await {
+        let entry = Arc::new(lyrics_cache_entry(
+            video_id,
+            &data,
+            &provider,
+            matched_candidate.as_deref(),
+        ));
+        if let Err(error) = self
+            .lyrics_cache
+            .save(video_id, artist, title, entry)
+            .await
+        {
             eprintln!("[LYRICS-CACHE] Error saving alternate candidate cache after set: {error}");
         }
 
@@ -1093,7 +1109,7 @@ mod tests {
                 ..Default::default()
             }),
             TranslateClient::new(format!("{mock}/translate_a")),
-            Arc::new(LyricsCache::new(&dir)),
+            Arc::new(LyricsCache::new(&dir, 300)),
             Arc::new(RomanizationCache::new(&dir, 300)),
             Arc::new(TranslationCache::new(&dir, 300)),
         );
@@ -1125,7 +1141,7 @@ mod tests {
         assert_eq!(broadcast_messages[0]["type"], json!("lyrics_updated"));
         drop(broadcast_messages);
 
-        let cache_file = dir.join("vid.json");
+        let cache_file = dir.join("artist-song-vid.json");
         let raw = tokio::fs::read_to_string(&cache_file).await.unwrap();
         assert!(raw.ends_with('\n'));
         let parsed: Value = serde_json::from_str(&raw).unwrap();
@@ -1146,14 +1162,18 @@ mod tests {
     #[tokio::test]
     async fn plain_only_cache_is_used_as_fallback() {
         let dir = std::env::temp_dir().join(format!("lyrics-pipeline-test2-{}", crate::cache::now_ms()));
-        let cache = LyricsCache::new(&dir);
+        let cache = LyricsCache::new(&dir, 300);
         cache.init().await.unwrap();
         let entry = crate::cache::lyrics_cache_entry(
+            "vid2",
             &json!({"plainLyrics": "only plain", "provider": "lrclib"}),
             "lrclib",
             None,
         );
-        cache.save("vid2", &entry).await.unwrap();
+        cache
+            .save("vid2", "Artist", "Song", Arc::new(entry))
+            .await
+            .unwrap();
 
         let mock = spawn_mock(vec![]).await;
         let pipeline = Pipeline::new(

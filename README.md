@@ -11,8 +11,8 @@ crates/
   lyric-server/            bin: axum HTTP + WebSocket, song state, static files,
                            image proxy, config, logger wiring
   lyrics-core/             lib: LRC/text/matching/providers/caches/pipeline
-  romanize/                lib: detection + ja/zh/ko romanization
-  smtc/                    lib: media source (Windows / replay / mock / stub)
+  lyrics-romanize/         lib: detection + ja/zh/ko romanization
+  lyrics-smtc/             lib: media source (Windows / replay / mock / stub)
                            + smtc-dump bin
 scripts/package.ps1        release build + 7z packaging
 tools/parity/              Node oracle / conformance tooling (dev only)
@@ -25,13 +25,15 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-Optional romanization backends are cargo features (heavy dependencies stay out
-of the default build):
+The server enables Japanese, Chinese and Korean romanization by default:
+`lyrics-romanize` is built with the `ja` and `zh` features in
+`crates/lyric-server/Cargo.toml`. The features stay optional at the crate level
+so a standalone `lyrics-romanize` build can skip the heavy lindera/pinyin
+dependencies:
 
 ```powershell
-cargo test -p romanize --features detect   # lingua language detection
-cargo build -p romanize --features ja      # lindera + IPADIC (downloads dictionary)
-cargo build -p romanize --features zh      # lindera + CC-CEDICT + pinyin
+cargo test -p lyrics-romanize --features detect   # lingua language detection
+cargo test -p lyrics-romanize --features ja,zh    # Japanese/Chinese romanization tests
 ```
 
 Korean romanization is in-tree and always available.
@@ -56,7 +58,7 @@ ignored (the helper process and JS module unloading no longer exist).
 
 - API routes, JSON shapes, WebSocket messages, cache file formats and the
   static-file semantics follow the Node implementation.
-- The C# helper's SMTC polling is in-process (`smtc` crate); the NDJSON pipe,
+- The C# helper's SMTC polling is in-process (`lyrics-smtc` crate); the NDJSON pipe,
   `%TEMP%` extraction and reconnect supervisor are gone.
 - `videoId` hashing (SHA-1 over `sourceApp\ntitle\nartist\nalbum`), Jaro-Winkler
   over UTF-16 units and the non-transitive V8 sort are reproduced explicitly.
@@ -79,13 +81,12 @@ Implemented with exhaustive verification: Korean romanization (61k cases, 0
 mismatches against es-hangul).
 
 Implemented and smoke-tested live on this machine: the in-process Windows SMTC
-source (`cargo test -p smtc -- --ignored`, `smtc-dump`).
+source (`cargo test -p lyrics-smtc -- --ignored`, `smtc-dump`).
 
 Still open (all require a real machine / network):
 - Windows SMTC shadow run against the C# helper (plan T7), Spotify/Chrome/Edge/
   foobar2000/dual-player scenarios.
-- Romanization parity reports (T6): Japanese/Chinese diff review; the
-  `ja`/`zh` feature builds need the lindera dictionary mirror from plan §6.
+- Romanization parity reports (T6): Japanese/Chinese diff review.
 - Full T1-T5/T8 conformance and soak suites, and recording real upstream
   responses (T4).
 - Package size decision (D5: default release exe measured at ~9 MB) and the

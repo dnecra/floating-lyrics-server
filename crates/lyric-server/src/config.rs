@@ -113,6 +113,7 @@ pub struct Config {
     pub smtc_source: Option<String>,
     pub translation_inmemory_max_entries: usize,
     pub romanization_inmemory_max_entries: usize,
+    pub lyrics_inmemory_max_entries: usize,
 }
 
 fn exe_dir() -> PathBuf {
@@ -132,11 +133,12 @@ fn default_public_dir() -> PathBuf {
     if second.is_dir() {
         return second;
     }
-    // Development fallback: sibling of the workspace root.
+    // Development fallback: the Svelte client's static build next to the workspace root.
     let cwd_sibling = std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("..")
-        .join("lyric-client");
+        .join("lyric-client-svelte")
+        .join("build");
     if cwd_sibling.is_dir() {
         return cwd_sibling;
     }
@@ -176,6 +178,8 @@ impl Config {
             env_number_or("TRANSLATION_INMEMORY_MAX_ENTRIES", 300.0).max(0.0) as usize;
         let romanization_inmemory_max_entries =
             env_number_or("ROMANIZATION_INMEMORY_MAX_ENTRIES", 300.0).max(0.0) as usize;
+        let lyrics_inmemory_max_entries =
+            env_number_or("LYRICS_INMEMORY_MAX_ENTRIES", 300.0).max(0.0) as usize;
         // Accepted and ignored for compatibility.
         for ignored in [
             "ROMANIZATION_IDLE_UNLOAD_MS",
@@ -203,6 +207,7 @@ impl Config {
             smtc_source,
             translation_inmemory_max_entries,
             romanization_inmemory_max_entries,
+            lyrics_inmemory_max_entries,
         }
     }
 }

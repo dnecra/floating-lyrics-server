@@ -202,15 +202,22 @@ pub async fn serve_static(
         return not_found();
     };
     let relative = decoded.trim_start_matches('/');
-    let requested = lexical_normalize(&public_dir.join(relative));
+    let mut requested = lexical_normalize(&public_dir.join(relative));
 
     if !is_within(public_dir, &requested) {
         return forbidden();
     }
 
-    let Ok(metadata) = tokio::fs::metadata(&requested).await else {
+    let Ok(mut metadata) = tokio::fs::metadata(&requested).await else {
         return not_found();
     };
+    if metadata.is_dir() {
+        requested = requested.join("index.html");
+        let Ok(index_metadata) = tokio::fs::metadata(&requested).await else {
+            return not_found();
+        };
+        metadata = index_metadata;
+    }
     if !metadata.is_file() {
         return not_found();
     }

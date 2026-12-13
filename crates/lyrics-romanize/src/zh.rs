@@ -16,10 +16,10 @@ pub fn romanize(text: &str) -> Option<String> {
 
 #[cfg(feature = "zh")]
 fn zh_impl(text: &str) -> Option<String> {
+    use lindera::analysis::tokenizer::Tokenizer;
     use lindera::dictionary::load_dictionary;
     use lindera::mode::Mode;
     use lindera::segmenter::Segmenter;
-    use lindera::tokenizer::Tokenizer;
 
     if text.trim().is_empty() {
         return None;
@@ -47,25 +47,31 @@ fn zh_impl(text: &str) -> Option<String> {
 }
 
 #[cfg(feature = "zh")]
-fn romanize_segment(tokenizer: &lindera::tokenizer::Tokenizer, segment: &str) -> String {
-    let Ok(tokens) = tokenizer.tokenize(segment) else {
+fn romanize_segment(tokenizer: &lindera::analysis::tokenizer::Tokenizer, segment: &str) -> String {
+    let Ok(mut tokens) = tokenizer.tokenize(segment) else {
         return segment.to_string();
     };
     let mut parts: Vec<String> = Vec::new();
-    for token in &tokens {
-        let surface = token.surface.as_ref();
-        let details: Vec<&str> = token.details().iter().map(|d| *d).collect();
+    for token in tokens.iter_mut() {
+        let surface = token.surface.to_string();
+        let details: Vec<String> = token.details().iter().map(|d| d.to_string()).collect();
         let char_count = surface.chars().count();
-        let reading = details.get(7).copied().unwrap_or("*");
+        // CC-CEDICT details: [4] is the pinyin reading, [7] is the English gloss.
+        let reading = details.get(4).map(|d| d.as_str()).unwrap_or("*");
         let romanized = if char_count > 1 && reading != "*" {
             clean_cedict_reading(reading)
         } else {
-            pinyin::pinyin(surface, &pinyin::PinyinOptions::default())
-                .unwrap_or_default()
-                .to_lowercase()
+            use pinyin::ToPinyin;
+            surface
+                .as_str()
+                .to_pinyin()
+                .flatten()
+                .map(|p| p.plain())
+                .collect::<Vec<_>>()
+                .join("")
         };
         if romanized.trim().is_empty() {
-            parts.push(surface.to_string());
+            parts.push(surface);
         } else {
             parts.push(romanized);
         }
@@ -91,5 +97,14 @@ mod tests {
     fn without_feature_returns_none() {
         #[cfg(not(feature = "zh"))]
         assert_eq!(super::romanize("世界"), None);
+    }
+
+    #[test]
+    fn with_feature_romanizes() {
+        #[cfg(feature = "zh")]
+        {
+            let out = super::romanize("世界").unwrap_or_default();
+            assert_eq!(out, "shi jie");
+        }
     }
 }

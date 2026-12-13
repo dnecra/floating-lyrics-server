@@ -1,8 +1,8 @@
 //! Language detection and Japanese/Chinese/Korean romanization.
 //!
-//! Heavy dependencies are isolated behind cargo features so the default
-//! workspace build stays fast:
-//! - `ja`: lindera + IPADIC (dictionary downloaded at build time)
+//! Heavy dependencies are isolated behind cargo features so the crate can be
+//! built without them; the server enables `ja` and `zh`:
+//! - `ja`: lindera + IPADIC (dictionary embedded at build time)
 //! - `zh`: lindera + CC-CEDICT and the `pinyin` crate
 //! - `detect`: lingua
 //!

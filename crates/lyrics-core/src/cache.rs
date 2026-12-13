@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
@@ -11,6 +13,41 @@ use crate::video_id::is_safe_video_id;
 
 pub const ROMANIZATION_CACHE_SUFFIX: &str = ".romanized.json";
 pub const TRANSLATION_CACHE_SUFFIX: &str = ".translated.en.json";
+
+/// Shortest videoId prefix used in a readable cache file name.
+const CACHE_ID_MIN_CHARS: usize = 6;
+/// Longest artist/title component kept in a readable cache file name.
+const CACHE_NAME_MAX_CHARS: usize = 40;
+
+/// Turns free-form metadata into a lowercase, filename-safe component:
+/// alphanumerics are kept, runs of everything else become one `_`.
+fn sanitize_cache_component(input: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0;
+    let mut separator = false;
+    for c in input.chars() {
+        if chars >= CACHE_NAME_MAX_CHARS {
+            break;
+        }
+        if c.is_alphanumeric() {
+            for lower in c.to_lowercase() {
+                out.push(lower);
+                chars += 1;
+            }
+            separator = false;
+        } else if !separator && !out.is_empty() {
+            out.push('_');
+            separator = true;
+            chars += 1;
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Milliseconds since the Unix epoch, mirroring `Date.now()`.
 pub fn now_ms() -> i64 {
@@ -24,82 +61,114 @@ fn number(value: f64) -> Value {
     crate::js::js_number_to_json(value)
 }
 
-fn entry_timestamp(entry: &Value) -> f64 {
-    entry
-        .get("timestamp")
-        .map(crate::js::js_number)
-        .unwrap_or(0.0)
-}
+/// Counter for unique temp-file names, so concurrent writers of the same
+/// cache key cannot clobber each other's partial file.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 async fn write_json_atomically(path: &Path, value: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     let text = format!("{}\n", serde_json::to_string_pretty(value)?);
+    let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}.tmp",
+        "{}.{}.{}.tmp",
+        std::process::id(),
+        unique,
         path.extension().and_then(|e| e.to_str()).unwrap_or("json")
     ));
     tokio::fs::write(&tmp, text).await?;
-    tokio::fs::rename(&tmp, path).await?;
+    if let Err(error) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error);
+    }
     Ok(())
 }
 
-/// Generic in-memory cache pruned by entry timestamp.
-#[derive(Default)]
+/// Bounded in-memory cache with least-recently-used eviction.
+///
+/// Every hit promotes its entry, and eviction only runs once the capacity is
+/// exceeded, trimming back to 90% so the sort is amortized instead of paid on
+/// every insert.
 struct MemoryCache {
-    entries: HashMap<String, Value>,
+    entries: HashMap<String, MemoryEntry>,
+    capacity: usize,
+    clock: u64,
+}
+
+struct MemoryEntry {
+    value: Arc<Value>,
+    last_used: u64,
 }
 
 impl MemoryCache {
-    fn get(&self, key: &str) -> Option<Value> {
-        self.entries.get(key).cloned()
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            clock: 0,
+        }
     }
 
-    fn set(&mut self, key: String, value: Value, max_entries: usize) {
-        self.entries.insert(key, value);
-        self.prune(max_entries);
+    fn get(&mut self, key: &str) -> Option<Arc<Value>> {
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = clock;
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn set(&mut self, key: String, value: Arc<Value>) {
+        self.clock += 1;
+        let last_used = self.clock;
+        self.entries.insert(key, MemoryEntry { value, last_used });
+        self.evict();
     }
 
     fn remove(&mut self, key: &str) {
         self.entries.remove(key);
     }
 
-    fn prune(&mut self, max_entries: usize) {
-        if self.entries.is_empty() {
-            return;
-        }
-        if max_entries == 0 {
+    fn evict(&mut self) {
+        if self.capacity == 0 {
             self.entries.clear();
             return;
         }
-        if self.entries.len() <= max_entries {
+        if self.entries.len() <= self.capacity {
             return;
         }
-        let mut entries: Vec<(String, f64)> = self
+        let target = (self.capacity - self.capacity / 10).max(1);
+        let mut ages: Vec<(u64, String)> = self
             .entries
             .iter()
-            .map(|(key, value)| (key.clone(), entry_timestamp(value)))
+            .map(|(key, entry)| (entry.last_used, key.clone()))
             .collect();
-        entries.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        let remove_count = entries.len() - max_entries;
-        for (key, _) in entries.into_iter().take(remove_count) {
+        ages.sort_unstable_by_key(|(age, _)| *age);
+        let remove_count = self.entries.len() - target;
+        for (_, key) in ages.into_iter().take(remove_count) {
             self.entries.remove(&key);
         }
     }
 }
 
-/// The main lyrics cache (`<videoId>.json` plus the legacy single file).
+/// The main lyrics cache (`artist-title-<id prefix>.json`, plus the legacy
+/// `<videoId>.json` and single-file formats).
 pub struct LyricsCache {
     dir: PathBuf,
     memory: Mutex<MemoryCache>,
+    /// Resolved readable file names, keyed by the full videoId.
+    paths: Mutex<HashMap<String, PathBuf>>,
+    /// The legacy `lyrics-cache.json` map, read once on first miss.
+    legacy: tokio::sync::OnceCell<HashMap<String, Value>>,
 }
 
 impl LyricsCache {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
+    pub fn new(dir: impl Into<PathBuf>, max_memory_entries: usize) -> Self {
         Self {
             dir: dir.into(),
-            memory: Mutex::new(MemoryCache::default()),
+            memory: Mutex::new(MemoryCache::new(max_memory_entries)),
+            paths: Mutex::new(HashMap::new()),
+            legacy: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -111,70 +180,199 @@ impl LyricsCache {
         tokio::fs::create_dir_all(&self.dir).await
     }
 
-    pub fn memory_get(&self, video_id: &str) -> Option<Value> {
+    pub fn memory_get(&self, video_id: &str) -> Option<Arc<Value>> {
         self.memory.lock().get(video_id)
     }
 
-    pub fn memory_set(&self, video_id: &str, entry: Value) {
-        // LYRICS_CACHE_MAX_ENTRIES is Infinity in the Node build.
-        self.memory.lock().set(video_id.to_string(), entry, usize::MAX);
+    fn memory_set(&self, video_id: &str, entry: Arc<Value>) {
+        self.memory.lock().set(video_id.to_string(), entry);
+    }
+
+    fn sanitized_entry(entry: &Value) -> Value {
+        let mut sanitized = entry.as_object().cloned().unwrap_or_default();
+        let data = sanitize_lyrics_cache_data(entry.get("data").unwrap_or(&Value::Null));
+        sanitized.insert("data".into(), data);
+        Value::Object(sanitized)
     }
 
     /// `loadLyricsCacheEntryFromDisk(videoId)`.
-    pub async fn load(&self, video_id: &str) -> Option<Value> {
+    pub async fn load(&self, video_id: &str) -> Option<Arc<Value>> {
         if !is_safe_video_id(video_id) {
             return None;
         }
         if let Some(cached) = self.memory_get(video_id) {
             return Some(cached);
         }
-        let path = self.dir.join(format!("{video_id}.json"));
-        if let Ok(raw) = tokio::fs::read_to_string(&path).await {
-            if let Ok(entry) = serde_json::from_str::<Value>(&raw) {
-                if entry.get("timestamp").map(crate::js::js_truthy).unwrap_or(false) {
-                    let mut sanitized = entry.as_object().cloned().unwrap_or_default();
-                    let data = sanitize_lyrics_cache_data(entry.get("data").unwrap_or(&Value::Null));
-                    sanitized.insert("data".into(), data);
-                    let sanitized = Value::Object(sanitized);
-                    self.memory_set(video_id, sanitized.clone());
-                    return Some(sanitized);
-                }
+
+        // Old flat name, still used by migrated entries.
+        let flat = self.dir.join(format!("{video_id}.json"));
+        if let Some(entry) = self.load_file(video_id, &flat).await {
+            return Some(entry);
+        }
+
+        // Readable name: `artist-title-<id prefix>.json`.
+        let known_path = self.paths.lock().get(video_id).cloned();
+        if let Some(path) = known_path {
+            if let Some(entry) = self.load_file(video_id, &path).await {
+                return Some(entry);
+            }
+        }
+        if let Some(path) = self.find_readable(video_id).await {
+            self.paths
+                .lock()
+                .insert(video_id.to_string(), path.clone());
+            if let Some(entry) = self.load_file(video_id, &path).await {
+                return Some(entry);
             }
         }
 
-        // Legacy single-file cache, migrated on first hit.
-        let legacy_path = self.dir.join("lyrics-cache.json");
-        if let Ok(raw) = tokio::fs::read_to_string(&legacy_path).await {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if let Some(legacy_entry) = parsed.get(video_id) {
-                    if legacy_entry
-                        .get("timestamp")
-                        .map(crate::js::js_truthy)
-                        .unwrap_or(false)
-                    {
-                        let mut sanitized = legacy_entry.as_object().cloned().unwrap_or_default();
-                        let data = sanitize_lyrics_cache_data(
-                            legacy_entry.get("data").unwrap_or(&Value::Null),
-                        );
-                        sanitized.insert("data".into(), data);
-                        let sanitized = Value::Object(sanitized);
-                        self.memory_set(video_id, sanitized.clone());
-                        let _ = self.save(video_id, &sanitized).await;
-                        return Some(sanitized);
-                    }
-                }
+        // Legacy single-file cache, migrated on first hit. It is parsed once;
+        // later misses never touch the file again.
+        let legacy_entry = self.legacy_entries().await.get(video_id)?.clone();
+        if !legacy_entry
+            .get("timestamp")
+            .map(crate::js::js_truthy)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let entry = Arc::new(Self::sanitized_entry(&legacy_entry));
+        self.memory_set(video_id, Arc::clone(&entry));
+        let _ = write_json_atomically(&flat, &entry).await;
+        Some(entry)
+    }
+
+    async fn load_file(&self, video_id: &str, path: &Path) -> Option<Arc<Value>> {
+        let raw = tokio::fs::read_to_string(path).await.ok()?;
+        let entry: Value = serde_json::from_str(&raw).ok()?;
+        if !entry.get("timestamp").map(crate::js::js_truthy).unwrap_or(false) {
+            return None;
+        }
+        let entry = Arc::new(Self::sanitized_entry(&entry));
+        self.memory_set(video_id, Arc::clone(&entry));
+        Some(entry)
+    }
+
+    /// Finds a readable cache file whose id suffix is a prefix of `video_id`.
+    async fn find_readable(&self, video_id: &str) -> Option<PathBuf> {
+        let total = video_id.chars().count();
+        let min = CACHE_ID_MIN_CHARS.min(total).max(1);
+        let suffixes: Vec<String> = (min..=total)
+            .map(|len| format!("-{}", video_id.chars().take(len).collect::<String>()))
+            .collect();
+        let mut dir = tokio::fs::read_dir(&self.dir).await.ok()?;
+        let mut candidates = Vec::new();
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(stem) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if stem.ends_with(".romanized") || stem.ends_with(".translated.en") {
+                continue;
+            }
+            if suffixes.iter().any(|suffix| stem.ends_with(suffix)) {
+                candidates.push(entry.path());
+            }
+        }
+        for path in candidates {
+            let Ok(raw) = tokio::fs::read_to_string(&path).await else {
+                continue;
+            };
+            let Ok(entry) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if entry.get("videoId").and_then(|v| v.as_str()) == Some(video_id) {
+                return Some(path);
             }
         }
         None
     }
 
-    /// `saveLyricsCacheEntryToDisk(videoId, entry)`.
-    pub async fn save(&self, video_id: &str, entry: &Value) -> std::io::Result<()> {
+    async fn legacy_entries(&self) -> &HashMap<String, Value> {
+        self.legacy
+            .get_or_init(|| async {
+                let path = self.dir.join("lyrics-cache.json");
+                tokio::fs::read_to_string(path)
+                    .await
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|parsed| parsed.as_object().cloned())
+                    .map(|entries| entries.into_iter().collect())
+                    .unwrap_or_default()
+            })
+            .await
+    }
+
+    /// `saveLyricsCacheEntryToDisk(videoId, entry)`; also fills the memory cache.
+    pub async fn save(
+        &self,
+        video_id: &str,
+        artist: &str,
+        title: &str,
+        entry: Arc<Value>,
+    ) -> std::io::Result<()> {
         if !is_safe_video_id(video_id) || entry.is_null() {
             return Ok(());
         }
-        let path = self.dir.join(format!("{video_id}.json"));
-        write_json_atomically(&path, entry).await
+        self.memory_set(video_id, Arc::clone(&entry));
+        let base = format!(
+            "{}-{}",
+            sanitize_cache_component(artist),
+            sanitize_cache_component(title)
+        );
+        let path = self.resolve_save_path(video_id, &base).await;
+        self.paths
+            .lock()
+            .insert(video_id.to_string(), path.clone());
+        write_json_atomically(&path, &entry).await?;
+        // Drop the old flat name once the readable file is safely written.
+        let flat = self.dir.join(format!("{video_id}.json"));
+        if flat != path {
+            let _ = tokio::fs::remove_file(flat).await;
+        }
+        Ok(())
+    }
+
+    /// Picks the readable file for `video_id`, growing the id suffix only when
+    /// another song already uses the same name.
+    async fn resolve_save_path(&self, video_id: &str, base: &str) -> PathBuf {
+        let total = video_id.chars().count();
+        let mut len = CACHE_ID_MIN_CHARS.min(total).max(1);
+        loop {
+            let prefix: String = video_id.chars().take(len).collect();
+            let path = self.dir.join(format!("{base}-{prefix}.json"));
+            match tokio::fs::read_to_string(&path).await {
+                Err(_) => return path,
+                Ok(raw) => {
+                    let same = serde_json::from_str::<Value>(&raw)
+                        .ok()
+                        .and_then(|entry| {
+                            entry
+                                .get("videoId")
+                                .and_then(|v| v.as_str())
+                                .map(|id| id == video_id)
+                        })
+                        .unwrap_or(false);
+                    if same {
+                        return path;
+                    }
+                }
+            }
+            if len < total {
+                len += 1;
+            } else {
+                // Same visible name and full id prefix: use a counter.
+                let mut counter = 1;
+                loop {
+                    let path = self.dir.join(format!("{base}-{video_id}-{counter}.json"));
+                    if tokio::fs::metadata(&path).await.is_err() {
+                        return path;
+                    }
+                    counter += 1;
+                }
+            }
+        }
     }
 }
 
@@ -182,27 +380,28 @@ impl LyricsCache {
 pub struct RomanizationCache {
     dir: PathBuf,
     memory: Mutex<MemoryCache>,
-    max_entries: usize,
 }
 
 impl RomanizationCache {
     pub fn new(dir: impl Into<PathBuf>, max_entries: usize) -> Self {
         Self {
             dir: dir.into(),
-            memory: Mutex::new(MemoryCache::default()),
-            max_entries,
+            memory: Mutex::new(MemoryCache::new(max_entries)),
         }
     }
 
-    pub async fn get(&self, video_id: &str) -> Option<Value> {
+    pub async fn get(&self, video_id: &str) -> Option<Arc<Value>> {
         if !is_safe_video_id(video_id) {
             return None;
         }
-        if let Some(entry) = self.memory.lock().get(video_id) {
-            if entry.get("timestamp").map(|v| v.is_number()).unwrap_or(false) {
-                return Some(entry);
+        {
+            let mut memory = self.memory.lock();
+            if let Some(entry) = memory.get(video_id) {
+                if entry.get("timestamp").map(|v| v.is_number()).unwrap_or(false) {
+                    return Some(entry);
+                }
+                memory.remove(video_id);
             }
-            self.memory.lock().remove(video_id);
         }
         let path = self
             .dir
@@ -217,11 +416,13 @@ impl RomanizationCache {
         {
             return None;
         }
-        let entry = serde_json::json!({
+        let entry = Arc::new(serde_json::json!({
             "timestamp": parsed["timestamp"],
             "data": normalize_lyrics_data_for_cache(&parsed["data"]),
-        });
-        self.memory.lock().set(video_id.to_string(), entry.clone(), self.max_entries);
+        }));
+        self.memory
+            .lock()
+            .set(video_id.to_string(), Arc::clone(&entry));
         Some(entry)
     }
 
@@ -238,7 +439,10 @@ impl RomanizationCache {
                 .as_object_mut()
                 .map(|o| o.insert("sourceHash".into(), Value::String(hash.to_string())));
         }
-        self.memory.lock().set(video_id.to_string(), entry.clone(), self.max_entries);
+        let entry = Arc::new(entry);
+        self.memory
+            .lock()
+            .set(video_id.to_string(), Arc::clone(&entry));
         let path = self
             .dir
             .join(format!("{video_id}{ROMANIZATION_CACHE_SUFFIX}"));
@@ -250,27 +454,28 @@ impl RomanizationCache {
 pub struct TranslationCache {
     dir: PathBuf,
     memory: Mutex<MemoryCache>,
-    max_entries: usize,
 }
 
 impl TranslationCache {
     pub fn new(dir: impl Into<PathBuf>, max_entries: usize) -> Self {
         Self {
             dir: dir.into(),
-            memory: Mutex::new(MemoryCache::default()),
-            max_entries,
+            memory: Mutex::new(MemoryCache::new(max_entries)),
         }
     }
 
-    pub async fn get(&self, video_id: &str) -> Option<Value> {
+    pub async fn get(&self, video_id: &str) -> Option<Arc<Value>> {
         if !is_safe_video_id(video_id) {
             return None;
         }
-        if let Some(entry) = self.memory.lock().get(video_id) {
-            if entry.get("timestamp").map(|v| v.is_number()).unwrap_or(false) {
-                return Some(entry);
+        {
+            let mut memory = self.memory.lock();
+            if let Some(entry) = memory.get(video_id) {
+                if entry.get("timestamp").map(|v| v.is_number()).unwrap_or(false) {
+                    return Some(entry);
+                }
+                memory.remove(video_id);
             }
-            self.memory.lock().remove(video_id);
         }
         let path = self
             .dir
@@ -285,11 +490,13 @@ impl TranslationCache {
         {
             return None;
         }
-        let entry = serde_json::json!({
+        let entry = Arc::new(serde_json::json!({
             "timestamp": parsed["timestamp"],
             "data": parsed["data"],
-        });
-        self.memory.lock().set(video_id.to_string(), entry.clone(), self.max_entries);
+        }));
+        self.memory
+            .lock()
+            .set(video_id.to_string(), Arc::clone(&entry));
         Some(entry)
     }
 
@@ -306,7 +513,10 @@ impl TranslationCache {
                 .as_object_mut()
                 .map(|o| o.insert("sourceHash".into(), Value::String(hash.to_string())));
         }
-        self.memory.lock().set(video_id.to_string(), entry.clone(), self.max_entries);
+        let entry = Arc::new(entry);
+        self.memory
+            .lock()
+            .set(video_id.to_string(), Arc::clone(&entry));
         let path = self
             .dir
             .join(format!("{video_id}{TRANSLATION_CACHE_SUFFIX}"));
@@ -314,8 +524,10 @@ impl TranslationCache {
     }
 }
 
-/// Builds a lyrics cache entry, preserving the Node field order.
+/// Builds a lyrics cache entry, preserving the Node field order and adding
+/// the videoId needed to resolve readable file names.
 pub fn lyrics_cache_entry(
+    video_id: &str,
     data: &Value,
     provider: &str,
     matched_candidate: Option<&str>,
@@ -330,6 +542,7 @@ pub fn lyrics_cache_entry(
             .map(|s| Value::String(s.to_string()))
             .unwrap_or(Value::Null),
     );
+    map.insert("videoId".into(), Value::String(video_id.to_string()));
     Value::Object(map)
 }
 
@@ -340,11 +553,21 @@ mod tests {
     #[tokio::test]
     async fn writes_pretty_json_with_trailing_newline() {
         let dir = std::env::temp_dir().join(format!("lyrics-cache-test-{}", now_ms()));
-        let cache = LyricsCache::new(&dir);
+        let cache = LyricsCache::new(&dir, 300);
         cache.init().await.unwrap();
-        let entry = serde_json::json!({"data": {"syncedLyrics": "[00:01.00] x"}, "timestamp": 1, "provider": "lrclib", "matchedCandidate": null});
-        cache.save("abc", &entry).await.unwrap();
-        let raw = tokio::fs::read_to_string(dir.join("abc.json")).await.unwrap();
+        let entry = Arc::new(lyrics_cache_entry(
+            "abc",
+            &serde_json::json!({"syncedLyrics": "[00:01.00] x", "provider": "lrclib"}),
+            "lrclib",
+            None,
+        ));
+        cache
+            .save("abc", "Artist", "Song", Arc::clone(&entry))
+            .await
+            .unwrap();
+        let raw = tokio::fs::read_to_string(dir.join("artist-song-abc.json"))
+            .await
+            .unwrap();
         assert!(raw.ends_with('\n'));
         assert!(raw.contains("  \"data\""));
         let loaded = cache.load("abc").await.unwrap();
@@ -355,9 +578,122 @@ mod tests {
     #[tokio::test]
     async fn rejects_path_traversal_ids() {
         let dir = std::env::temp_dir().join(format!("lyrics-cache-test2-{}", now_ms()));
-        let cache = LyricsCache::new(&dir);
-        assert!(cache.save("../escape", &serde_json::json!({"timestamp": 1})).await.is_ok());
+        let cache = LyricsCache::new(&dir, 300);
+        assert!(
+            cache
+                .save(
+                    "../escape",
+                    "Artist",
+                    "Song",
+                    Arc::new(serde_json::json!({"timestamp": 1})),
+                )
+                .await
+                .is_ok()
+        );
         assert!(!dir.join("..").join("escape.json").exists());
         assert!(cache.load("../escape").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn save_fills_the_memory_cache() {
+        let dir = std::env::temp_dir().join(format!("lyrics-cache-test3-{}", now_ms()));
+        let cache = LyricsCache::new(&dir, 10);
+        cache.init().await.unwrap();
+        let entry = Arc::new(serde_json::json!({"data": {"plainLyrics": "x"}, "timestamp": 1}));
+        cache.save("abc", "Artist", "Song", entry).await.unwrap();
+        assert!(cache.memory_get("abc").is_some());
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_cache_is_only_read_once() {
+        let dir = std::env::temp_dir().join(format!("lyrics-cache-test4-{}", now_ms()));
+        let cache = LyricsCache::new(&dir, 300);
+        cache.init().await.unwrap();
+        let legacy = serde_json::json!({
+            "one": {"data": {"plainLyrics": "a"}, "timestamp": 1},
+            "two": {"data": {"plainLyrics": "b"}, "timestamp": 2}
+        });
+        tokio::fs::write(dir.join("lyrics-cache.json"), legacy.to_string())
+            .await
+            .unwrap();
+        let first = cache.load("one").await.unwrap();
+        assert_eq!(first["data"]["plainLyrics"], "a");
+        // The legacy map now lives in memory: the second entry still loads
+        // even with the file gone.
+        tokio::fs::remove_file(dir.join("lyrics-cache.json")).await.unwrap();
+        let second = cache.load("two").await.unwrap();
+        assert_eq!(second["data"]["plainLyrics"], "b");
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[test]
+    fn memory_cache_evicts_least_recently_used() {
+        let mut cache = MemoryCache::new(2);
+        cache.set("a".into(), Arc::new(serde_json::json!({"timestamp": 1})));
+        cache.set("b".into(), Arc::new(serde_json::json!({"timestamp": 2})));
+        assert!(cache.get("a").is_some()); // promote a
+        cache.set("c".into(), Arc::new(serde_json::json!({"timestamp": 3})));
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("b").is_none());
+        assert!(cache.get("c").is_some());
+    }
+
+    #[tokio::test]
+    async fn readable_names_survive_a_cold_lookup() {
+        let dir = std::env::temp_dir().join(format!("lyrics-cache-test5-{}", now_ms()));
+        let cache = LyricsCache::new(&dir, 300);
+        cache.init().await.unwrap();
+        let id = "0123456789abcdef";
+        let entry = Arc::new(lyrics_cache_entry(
+            id,
+            &serde_json::json!({"syncedLyrics": "[00:01.00] x"}),
+            "lrclib",
+            None,
+        ));
+        cache
+            .save(id, "Car Seat Headrest", "Sober to Death", entry)
+            .await
+            .unwrap();
+        assert!(dir
+            .join("car_seat_headrest-sober_to_death-012345.json")
+            .exists());
+
+        // Simulate a restart: no memory or path knowledge.
+        let fresh = LyricsCache::new(&dir, 300);
+        let loaded = fresh.load(id).await.unwrap();
+        assert_eq!(loaded["videoId"], id);
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn colliding_names_grow_the_id_suffix() {
+        let dir = std::env::temp_dir().join(format!("lyrics-cache-test6-{}", now_ms()));
+        let cache = LyricsCache::new(&dir, 300);
+        cache.init().await.unwrap();
+        let first = "123abc111";
+        let second = "123abc222";
+        for (id, text) in [(first, "[00:01.00] a"), (second, "[00:01.00] b")] {
+            let entry = Arc::new(lyrics_cache_entry(
+                id,
+                &serde_json::json!({ "syncedLyrics": text }),
+                "lrclib",
+                None,
+            ));
+            cache.save(id, "Artist", "Song", entry).await.unwrap();
+        }
+        assert!(dir.join("artist-song-123abc.json").exists());
+        assert!(dir.join("artist-song-123abc2.json").exists());
+
+        let fresh = LyricsCache::new(&dir, 300);
+        assert_eq!(
+            fresh.load(first).await.unwrap()["data"]["syncedLyrics"],
+            "[00:01.00] a"
+        );
+        assert_eq!(
+            fresh.load(second).await.unwrap()["data"]["syncedLyrics"],
+            "[00:01.00] b"
+        );
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 }

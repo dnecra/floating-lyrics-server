@@ -1003,7 +1003,7 @@ mod tests {
     /// strings) as `input<TAB>expected` lines, then run:
     ///
     /// ```text
-    /// KO_DIFF_CORPUS=<path> cargo test -p romanize -- --ignored differential
+    /// KO_DIFF_CORPUS=<path> cargo test -p lyrics-romanize -- --ignored differential
     /// ```
     #[test]
     #[ignore]

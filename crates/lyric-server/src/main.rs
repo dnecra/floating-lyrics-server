@@ -39,7 +39,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Arc::new(Config::from_env());
 
     // Caches ----------------------------------------------------------------
-    let lyrics_cache = Arc::new(LyricsCache::new(&config.lyrics_dir));
+    let lyrics_cache = Arc::new(LyricsCache::new(
+        &config.lyrics_dir,
+        config.lyrics_inmemory_max_entries,
+    ));
     lyrics_cache.init().await?;
     lyrics_core::log::log_event(
         "info",
@@ -56,7 +59,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     // Providers -------------------------------------------------------------
-    let romanizer: Arc<dyn Romanizer> = Arc::new(romanize::engine());
+    let romanizer: Arc<dyn Romanizer> = Arc::new(lyrics_romanize::engine());
     let lrclib = LrclibClient::new(config.lrclib_base_url.clone());
     let musixmatch = MusixmatchClient::new(config.musixmatch.clone());
     let translate = TranslateClient::new(config.translate_base_url.clone());
@@ -92,7 +95,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     lyrics_core::log::log_event(
         "success",
         "SERVER",
-        &format!("Lyrics server running on http://{}:{}/lyrics", config.host, config.port),
+        &format!("Lyrics server running on http://{}:{}/", config.host, config.port),
     );
     lyrics_core::log::log_event(
         "info",
@@ -123,7 +126,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     lyrics_core::log::log_event(
         "info",
         "SERVER",
-        &format!("Romanization: {}", romanize::enabled_features().join(", ")),
+        &format!("Romanization: {}", lyrics_romanize::enabled_features().join(", ")),
     );
 
     spawn_smtc_pump(Arc::clone(&state), config.smtc_source.clone());
@@ -157,7 +160,7 @@ fn spawn_smtc_pump(state: Arc<AppState>, source_spec: Option<String>) {
             let mut attempts: u32 = 0;
             loop {
                 let explicit = source_spec.is_some();
-                let mut source = smtc::create_source(source_spec.as_deref());
+                let mut source = lyrics_smtc::create_source(source_spec.as_deref());
                 let mut produced: u64 = 0;
                 while let Some(payload) = source.next_payload() {
                     produced += 1;

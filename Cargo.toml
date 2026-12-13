@@ -3,8 +3,8 @@ resolver = "2"
 members = [
     "crates/lyric-server",
     "crates/lyrics-core",
-    "crates/romanize",
-    "crates/smtc",
+    "crates/lyrics-romanize",
+    "crates/lyrics-smtc",
 ]
 
 [workspace.package]

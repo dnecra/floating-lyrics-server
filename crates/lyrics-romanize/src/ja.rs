@@ -18,10 +18,10 @@ pub fn romanize(text: &str) -> Option<String> {
 
 #[cfg(feature = "ja")]
 fn ja_impl(text: &str) -> Option<String> {
+    use lindera::analysis::tokenizer::Tokenizer;
     use lindera::mode::Mode;
     use lindera::segmenter::Segmenter;
     use lindera::dictionary::load_dictionary;
-    use lindera::tokenizer::Tokenizer;
 
     if text.trim().is_empty() {
         return None;
@@ -29,19 +29,19 @@ fn ja_impl(text: &str) -> Option<String> {
     let dictionary = load_dictionary("embedded://ipadic").ok()?;
     let segmenter = Segmenter::new(Mode::Normal, dictionary, None);
     let tokenizer = Tokenizer::new(segmenter);
-    let tokens = tokenizer.tokenize(text).ok()?;
+    let mut tokens = tokenizer.tokenize(text).ok()?;
 
     let mut parts: Vec<String> = Vec::new();
-    for token in &tokens {
-        let surface = token.surface.as_ref();
-        let details: Vec<&str> = token.details().iter().map(|d| *d).collect();
-        let pos = details.first().copied().unwrap_or("");
-        let reading = details.get(7).copied().unwrap_or("*");
-        let reading = if reading == "*" { surface } else { reading };
+    for token in tokens.iter_mut() {
+        let surface = token.surface.to_string();
+        let details: Vec<String> = token.details().iter().map(|d| d.to_string()).collect();
+        let pos = details.first().map(|d| d.as_str()).unwrap_or("");
+        let reading = details.get(7).map(|d| d.as_str()).unwrap_or("*");
+        let reading = if reading == "*" { surface.as_str() } else { reading };
 
         // Particle rule: は/へ/を pronounced wa/e/o.
-        if pos == "助詞" && matches!(surface, "は" | "へ" | "を") {
-            parts.push(match surface {
+        if pos == "助詞" && matches!(surface.as_str(), "は" | "へ" | "を") {
+            parts.push(match surface.as_str() {
                 "は" => "wa".to_string(),
                 "へ" => "e".to_string(),
                 _ => "o".to_string(),
@@ -49,7 +49,7 @@ fn ja_impl(text: &str) -> Option<String> {
             continue;
         }
         if surface.chars().all(|c| c.is_ascii_punctuation() || c.is_whitespace()) {
-            parts.push(surface.to_string());
+            parts.push(surface);
             continue;
         }
         parts.push(katakana_to_hepburn(reading));
@@ -165,7 +165,7 @@ fn single_kana(c: char) -> &'static str {
 
 #[cfg(feature = "ja")]
 fn apply_long_vowels(input: &str) -> String {
-    let mut chars: Vec<char> = input.chars().collect();
+    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < chars.len() {
@@ -214,5 +214,14 @@ mod tests {
     fn without_feature_returns_none() {
         #[cfg(not(feature = "ja"))]
         assert_eq!(super::romanize("こんにちは"), None);
+    }
+
+    #[test]
+    fn with_feature_romanizes() {
+        #[cfg(feature = "ja")]
+        {
+            let out = super::romanize("こんにちは世界").unwrap_or_default();
+            assert_eq!(out, "konnichiha sekai");
+        }
     }
 }

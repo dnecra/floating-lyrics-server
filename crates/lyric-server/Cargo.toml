@@ -12,8 +12,8 @@ no-console = []
 
 [dependencies]
 lyrics-core = { path = "../lyrics-core" }
-romanize = { path = "../romanize" }
-smtc = { path = "../smtc" }
+lyrics-romanize = { path = "../lyrics-romanize", features = ["ja", "zh"] }
+lyrics-smtc = { path = "../lyrics-smtc" }
 serde.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
