@@ -27,8 +27,11 @@ pub fn detect(text: &str) -> Option<String> {
 
 #[cfg(feature = "detect")]
 fn lingua_impl(text: &str) -> Option<String> {
-    use lingua::{Language, LanguageDetectorBuilder};
+    use lingua::{Language, LanguageDetector, LanguageDetectorBuilder};
 
+    static DETECTOR: std::sync::OnceLock<LanguageDetector> = std::sync::OnceLock::new();
+
+    // Keep in step with the `lingua` features in Cargo.toml.
     let languages = [
         Language::English,
         Language::Japanese,
@@ -51,13 +54,15 @@ fn lingua_impl(text: &str) -> Option<String> {
         Language::Swedish,
         Language::Tagalog,
     ];
-    let detector = LanguageDetectorBuilder::from_languages(&languages).build();
-    detector
+    DETECTOR
+        .get_or_init(|| LanguageDetectorBuilder::from_languages(&languages).build())
         .detect_language_of(text)
         .map(|language| language_code(language).to_string())
 }
 
 #[cfg(feature = "detect")]
+// The `_` arm is unreachable only while no extra lingua features are enabled.
+#[allow(unreachable_patterns)]
 fn language_code(language: lingua::Language) -> &'static str {
     use lingua::Language;
     match language {

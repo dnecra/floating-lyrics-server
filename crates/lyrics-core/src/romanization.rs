@@ -256,4 +256,19 @@ mod tests {
         assert_eq!(entries[0]["sourceIndex"], 0);
         assert_eq!(entries[1]["sourceIndex"], 1);
     }
+
+    #[test]
+    fn word_synced_lines_keep_separate_romanization_entries() {
+        // The line-level fallback derived from enhanced LRC must keep one
+        // line per source line, or romanization collapses into one entry.
+        let data = json!({
+            "wordSyncedLyrics": "[00:01.00] <00:01.00> こんにちは\n[00:02.00] <00:02.00> 世界"
+        });
+        let payload = build_romanized_lyrics_data(&MockRomanizer, &data);
+        let out = attach_romanization_payload(&data, &payload);
+        let entries = out["romanizedSyncedLyrics"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["sourceIndex"], 0);
+        assert_eq!(entries[1]["sourceIndex"], 1);
+    }
 }

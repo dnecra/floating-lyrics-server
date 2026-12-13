@@ -22,7 +22,28 @@ serde_json.workspace = true
 regex.workspace = true
 lindera = { version = "7.4", optional = true, default-features = false }
 pinyin = { version = "0.11", optional = true }
-lingua = { version = "1.8", optional = true }
+lingua = { version = "1.8", optional = true, default-features = false, features = [
+    "arabic",
+    "chinese",
+    "dutch",
+    "english",
+    "french",
+    "german",
+    "hindi",
+    "indonesian",
+    "italian",
+    "japanese",
+    "korean",
+    "polish",
+    "portuguese",
+    "russian",
+    "spanish",
+    "swedish",
+    "tagalog",
+    "thai",
+    "turkish",
+    "vietnamese",
+] }
 
 [dev-dependencies]
 tokio.workspace = true

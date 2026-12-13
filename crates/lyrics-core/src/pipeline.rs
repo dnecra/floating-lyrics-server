@@ -15,7 +15,8 @@ use crate::cache::{
 };
 use crate::js;
 use crate::language::{
-    get_translation_language_meta, should_translate_lyric_line, TranslationLanguageMeta,
+    get_translation_language_meta, is_eligible_translation_line, should_translate_lyric_line,
+    TranslationLanguageMeta,
 };
 use crate::lrc_red::LrcRedClient;
 use crate::lrclib::LrclibClient;
@@ -225,6 +226,10 @@ impl Pipeline {
 
     async fn resolve_romanization_payload(&self, video_id: &str, data: &Value) -> Value {
         if !is_romanizable_lyrics_data(data) {
+            crate::log::log_debug(
+                "ROMANIZE",
+                &format!("[ROMANIZE] Skipped {video_id}: no romanizable text"),
+            );
             return json!({});
         }
         let hash = Self::source_hash(data);
@@ -234,12 +239,23 @@ impl Pipeline {
             if valid {
                 if let Some(data) = cached.get("data") {
                     if data.is_object() {
+                        let lines = lrc_line_count(data.get("syncedLyrics"));
+                        crate::log::log_event(
+                            "info",
+                            "ROMANIZE",
+                            &format!(
+                                "[ROMANIZE] Cache hit for {video_id} ({lines} lines, 0 ms)"
+                            ),
+                        );
                         return data.clone();
                     }
                 }
             }
         }
+        let started = std::time::Instant::now();
         let payload = build_romanized_lyrics_data(self.romanizer.as_ref(), data);
+        let elapsed = started.elapsed().as_millis();
+        let lines = lrc_line_count(payload.get("syncedLyrics"));
         if payload
             .as_object()
             .map(|o| !o.is_empty())
@@ -248,6 +264,17 @@ impl Pipeline {
             self.romanization_cache
                 .set(video_id, &payload, Some(&hash))
                 .await;
+            crate::log::log_event(
+                "info",
+                "ROMANIZE",
+                &format!("[ROMANIZE] Romanized {lines} lines for {video_id} in {elapsed} ms"),
+            );
+        } else {
+            crate::log::log_event(
+                "info",
+                "ROMANIZE",
+                &format!("[ROMANIZE] Nothing to romanize for {video_id} ({elapsed} ms)"),
+            );
         }
         payload
     }
@@ -264,7 +291,8 @@ impl Pipeline {
         get_translation_language_meta(self.romanizer.as_ref(), data, excluded)
     }
 
-    async fn build_translated_lyrics_data(&self, data: &Value) -> Value {
+    /// `song_language` is the language detected for the lyrics as a whole.
+    async fn build_translated_lyrics_data(&self, data: &Value, song_language: &str) -> Value {
         let normalized = normalize_lyrics_data_for_cache(data);
         let synced_source = data
             .get("syncLyrics")
@@ -276,9 +304,18 @@ impl Pipeline {
         if synced_lines.is_empty() {
             return json!({});
         }
+        // For a non-English song translate every lyric line: guessing the
+        // language of a short line on its own is unreliable.
+        let song_is_foreign = !matches!(song_language, "" | "en" | "eng");
         let eligible: Vec<&SyncedLine> = synced_lines
             .iter()
-            .filter(|line| should_translate_lyric_line(self.romanizer.as_ref(), &line.text))
+            .filter(|line| {
+                if song_is_foreign {
+                    is_eligible_translation_line(&line.text)
+                } else {
+                    should_translate_lyric_line(self.romanizer.as_ref(), &line.text)
+                }
+            })
             .collect();
         if eligible.is_empty() {
             return json!({});
@@ -291,7 +328,10 @@ impl Pipeline {
                 .get(index)
                 .map(|t| t.trim().to_string())
                 .unwrap_or_default();
-            if translated.is_empty() {
+            // An English line in a foreign song comes back unchanged.
+            if translated.is_empty()
+                || translated.to_lowercase() == line.text.trim().to_lowercase()
+            {
                 continue;
             }
             translated_synced.push(json!({
@@ -306,7 +346,12 @@ impl Pipeline {
         json!({ "translatedSyncedLyrics": translated_synced })
     }
 
-    async fn resolve_translation_payload(&self, video_id: &str, data: &Value) -> Value {
+    async fn resolve_translation_payload(
+        &self,
+        video_id: &str,
+        data: &Value,
+        song_language: &str,
+    ) -> Value {
         let hash = Self::source_hash(data);
         if let Some(cached) = self.translation_cache.get(video_id).await {
             let cached_hash = cached.get("sourceHash").and_then(|v| v.as_str());
@@ -314,15 +359,12 @@ impl Pipeline {
             if valid {
                 if let Some(data) = cached.get("data") {
                     if data.is_object() {
+                        let lines = translated_line_count(data);
                         crate::log::log_event(
                             "info",
-                            "LYRICS",
+                            "TRANSLATE",
                             &format!(
-                                "[TRANSLATION] Cache hit for {video_id} ({} lines)",
-                                data.get("translatedSyncedLyrics")
-                                    .and_then(|v| v.as_array())
-                                    .map(|a| a.len())
-                                    .unwrap_or(0)
+                                "[TRANSLATE] Cache hit for {video_id} ({lines} lines, 0 ms)"
                             ),
                         );
                         return data.clone();
@@ -333,9 +375,16 @@ impl Pipeline {
 
         let (is_first, receiver) = self.translation_flight.acquire(video_id);
         if !is_first {
+            crate::log::log_debug(
+                "TRANSLATE",
+                &format!("[TRANSLATE] Waiting for in-progress translation: {video_id}"),
+            );
             return SingleFlight::wait(receiver).await.unwrap_or_else(|| json!({}));
         }
-        let payload = self.build_translated_lyrics_data(data).await;
+        let started = std::time::Instant::now();
+        let payload = self.build_translated_lyrics_data(data, song_language).await;
+        let elapsed = started.elapsed().as_millis();
+        let lines = translated_line_count(&payload);
         if payload
             .as_object()
             .map(|o| !o.is_empty())
@@ -344,6 +393,17 @@ impl Pipeline {
             self.translation_cache
                 .set(video_id, &payload, Some(&hash))
                 .await;
+            crate::log::log_event(
+                "info",
+                "TRANSLATE",
+                &format!("[TRANSLATE] Translated {lines} lines for {video_id} in {elapsed} ms"),
+            );
+        } else {
+            crate::log::log_event(
+                "info",
+                "TRANSLATE",
+                &format!("[TRANSLATE] No translation produced for {video_id} ({elapsed} ms)"),
+            );
         }
         self.translation_flight.complete(video_id, Some(payload.clone()));
         payload
@@ -361,7 +421,9 @@ impl Pipeline {
             object.insert("translationState".into(), json!("excluded"));
             return Value::Object(object);
         }
-        let payload = self.resolve_translation_payload(video_id, data).await;
+        let payload = self
+            .resolve_translation_payload(video_id, data, &meta.detected_language)
+            .await;
         let translated = payload
             .get("translatedSyncedLyrics")
             .and_then(|v| v.as_array())
@@ -408,8 +470,11 @@ impl Pipeline {
             Some(lines) => {
                 crate::log::log_event(
                     "info",
-                    "LYRICS",
-                    &format!("[TRANSLATION] Cache hit for {video_id} ({} lines)", lines.len()),
+                    "TRANSLATE",
+                    &format!(
+                        "[TRANSLATE] Cache hit for {video_id} ({} lines, 0 ms)",
+                        lines.len()
+                    ),
                 );
                 object.insert("translatedSyncedLyrics".into(), Value::Array(lines));
                 object.insert("translationState".into(), json!("ready"));
@@ -433,14 +498,39 @@ impl Pipeline {
     ) -> Value {
         let meta = self.translation_meta(data, &options.excluded_languages);
         if meta.is_excluded && !meta.force_translate {
+            crate::log::log_event(
+                "info",
+                "TRANSLATE",
+                &format!(
+                    "[TRANSLATE] Skipped {video_id}: language {} is excluded",
+                    meta.detected_language
+                ),
+            );
             let mut object = data.as_object().cloned().unwrap_or_default();
             object.insert("translationLanguage".into(), meta.to_json());
             object.insert("translationState".into(), json!("excluded"));
             return Value::Object(object);
         }
         if meta.is_likely_non_english {
+            crate::log::log_event(
+                "info",
+                "TRANSLATE",
+                &format!(
+                    "[TRANSLATE] {video_id}: {} eligible line(s), detected {}",
+                    meta.eligible_line_count,
+                    if meta.detected_language.is_empty() {
+                        "unknown"
+                    } else {
+                        &meta.detected_language
+                    }
+                ),
+            );
             self.attach_translation(video_id, data, &meta).await
         } else {
+            crate::log::log_debug(
+                "TRANSLATE",
+                &format!("[TRANSLATE] {video_id}: likely English, cache lookup only"),
+            );
             self.attach_cached_translation(video_id, data, &meta).await
         }
     }
@@ -600,7 +690,8 @@ impl Pipeline {
                     "info",
                     "LYRICS",
                     &format!(
-                        "Using {cached_provider} lyrics from cache for videoId: {video_id}"
+                        "[PROVIDER] Using {cached_provider} ({}) lyrics from cache for videoId: {video_id}",
+                        sync_label(lyric_sync(&data))
                     ),
                 );
                 let mut response_data = self.attach_romanization(video_id, &data).await;
@@ -676,6 +767,7 @@ impl Pipeline {
         broadcast: Option<&Broadcast>,
         options: &FetchOptions,
     ) -> Option<Value> {
+        let fetch_started = std::time::Instant::now();
         crate::log::log_once(
             "LYRICS",
             &format!("Fetching for: \"{title}\" by \"{artist}\" ({video_id})"),
@@ -697,6 +789,7 @@ impl Pipeline {
         // lrc.red is the primary provider. LRCLIB is consulted only when
         // lrc.red has nothing, or when lrc.red only has line-synced lyrics and
         // LRCLIB might have word-synced ones: word sync always wins.
+        let lrc_red_started = std::time::Instant::now();
         let mut lrc_red_match = self
             .find_lrc_red_candidate(&artist_candidates, title, duration)
             .await;
@@ -711,6 +804,19 @@ impl Pipeline {
                 );
             }
         }
+        let lrc_red_elapsed = lrc_red_started.elapsed().as_millis();
+        crate::log::log_event(
+            "info",
+            "LYRICS",
+            &format!(
+                "[PROVIDER] lrc.red: {} in {lrc_red_elapsed} ms",
+                match lrc_red_match.as_ref() {
+                    Some((item, matched)) =>
+                        format!("{} match (matched: {matched})", sync_label(lyric_sync(item))),
+                    None => "no match".to_string(),
+                }
+            ),
+        );
         let lrc_red_is_word = lrc_red_match
             .as_ref()
             .map(|(item, _)| lyric_sync(item) == LyricSync::Word)
@@ -718,6 +824,7 @@ impl Pipeline {
 
         let mut lrclib_match = None;
         if !lrc_red_is_word {
+            let lrclib_started = std::time::Instant::now();
             let (album_match, no_album_match, cleaned_match) = futures::join!(
                 self.find_lyrics_in_search_pass(&artist_candidates, title, album, duration, ""),
                 self.find_lyrics_in_search_pass(&artist_candidates, title, "", duration, " (no-album)"),
@@ -745,6 +852,27 @@ impl Pipeline {
                     );
                 }
             }
+            let lrclib_elapsed = lrclib_started.elapsed().as_millis();
+            crate::log::log_event(
+                "info",
+                "LYRICS",
+                &format!(
+                    "[PROVIDER] lrclib: {} in {lrclib_elapsed} ms",
+                    match lrclib_match.as_ref() {
+                        Some((item, matched)) => format!(
+                            "{} match (matched: {matched})",
+                            sync_label(lyric_sync(item))
+                        ),
+                        None => "no match".to_string(),
+                    }
+                ),
+            );
+        } else {
+            crate::log::log_event(
+                "info",
+                "LYRICS",
+                "[PROVIDER] lrclib: skipped (lrc.red already word-synced)",
+            );
         }
 
         // Prefer the richer sync level; lrc.red wins ties as the primary.
@@ -775,8 +903,9 @@ impl Pipeline {
             "info",
             "LYRICS",
             &format!(
-                "Using {} lyrics for: {title} by {artist}",
-                if provider == "lrc.red" { "lrc.red" } else { "LRCLib" }
+                "[PROVIDER] Selected {provider} ({}) for: {title} by {artist} ({} ms)",
+                sync_label(lyric_sync(&best_match)),
+                fetch_started.elapsed().as_millis()
             ),
         );
         let data = with_lyrics_provider(&lyrics_data, provider);
@@ -1018,6 +1147,29 @@ impl Pipeline {
             error: None,
         }
     }
+}
+
+fn sync_label(sync: LyricSync) -> &'static str {
+    match sync {
+        LyricSync::Word => "word-synced",
+        LyricSync::Line => "line-synced",
+        LyricSync::None => "plain",
+    }
+}
+
+fn lrc_line_count(value: Option<&Value>) -> usize {
+    match value {
+        Some(Value::String(text)) => text.lines().filter(|line| !line.trim().is_empty()).count(),
+        Some(Value::Array(lines)) => lines.len(),
+        _ => 0,
+    }
+}
+
+fn translated_line_count(data: &Value) -> usize {
+    data.get("translatedSyncedLyrics")
+        .and_then(|value| value.as_array())
+        .map(|lines| lines.len())
+        .unwrap_or(0)
 }
 
 /// lrc.red's search is token based and its tokenizer drops queries that
@@ -1358,6 +1510,105 @@ mod tests {
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["provider"], json!("lrc.red"));
         assert_eq!(parsed["data"]["wordSyncedLyrics"], json!(word_synced_lrc()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn word_synced_lines_get_one_translation_each() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrics-pipeline-translation-{}",
+            crate::cache::now_ms()
+        ));
+        let mock = spawn_mock(vec![
+            lrc_red_search_route("GBAYE9200070"),
+            (
+                "/s/GBAYE9200070.lrc",
+                "[00:01.00] <00:01.00> こんにちは\n[00:02.00] <00:02.00> 世界".to_string(),
+            ),
+            (
+                "/translate_a/single",
+                json!([[["[[LYRICS_LINE_0000]] hello\n[[LYRICS_LINE_0001]] world"]]]).to_string(),
+            ),
+        ])
+        .await;
+        let naming = Arc::new(CacheNaming::new());
+        let pipeline = Pipeline::new(
+            Arc::new(DetectEs),
+            LrcRedClient::new(mock.clone()),
+            LrclibClient::new(mock.clone()),
+            TranslateClient::new(format!("{mock}/translate_a")),
+            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
+        );
+        let result = pipeline
+            .fetch_lyrics("tr", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
+            .await;
+        assert!(result.success, "{result:?}");
+        let data = result.data.unwrap();
+        assert_eq!(data["translationState"], json!("ready"));
+        let translated = data["translatedSyncedLyrics"].as_array().unwrap();
+        assert_eq!(translated.len(), 2);
+        assert_eq!(translated[0]["sourceIndex"], json!(0));
+        assert_eq!(translated[1]["sourceIndex"], json!(1));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Indonesian for the whole song, but "English" for any single line.
+    struct DetectIdForWholeSong;
+
+    impl crate::romanization::Romanizer for DetectIdForWholeSong {
+        fn detect_language(&self, text: &str) -> Option<String> {
+            Some(if text.contains('\n') { "id" } else { "en" }.into())
+        }
+        fn romanize_japanese(&self, _text: &str) -> Option<String> {
+            None
+        }
+        fn romanize_korean(&self, _text: &str) -> Option<String> {
+            None
+        }
+        fn romanize_chinese(&self, _text: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_song_translates_every_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrics-pipeline-song-language-{}",
+            crate::cache::now_ms()
+        ));
+        let mock = spawn_mock(vec![
+            lrc_red_search_route("GBAYE9200070"),
+            (
+                "/s/GBAYE9200070.lrc",
+                "[00:01.00] aku rindu\n[00:02.00] kamu\n[00:03.00] yeah".to_string(),
+            ),
+            (
+                "/translate_a/single",
+                json!([[["[[LYRICS_LINE_0000]] I miss\n[[LYRICS_LINE_0001]] you\n[[LYRICS_LINE_0002]] yeah"]]])
+                    .to_string(),
+            ),
+        ])
+        .await;
+        let naming = Arc::new(CacheNaming::new());
+        let pipeline = Pipeline::new(
+            Arc::new(DetectIdForWholeSong),
+            LrcRedClient::new(mock.clone()),
+            LrclibClient::new(mock.clone()),
+            TranslateClient::new(format!("{mock}/translate_a")),
+            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
+        );
+        let result = pipeline
+            .fetch_lyrics("id", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
+            .await;
+        let data = result.data.unwrap();
+        // "yeah" comes back unchanged, so it gets no duplicate translation.
+        let translated = data["translatedSyncedLyrics"].as_array().unwrap();
+        assert_eq!(translated.len(), 2);
+        assert_eq!(translated[1]["text"], json!("you"));
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

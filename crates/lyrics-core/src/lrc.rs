@@ -59,25 +59,31 @@ pub fn split_word_synced_lrc(text: &str) -> (Option<String>, String) {
         return (None, text.to_string());
     }
     // Tags leave whitespace on both sides of each boundary; keep one separator
-    // so the line-level fallback reads like normal text.
-    fn push(out: &mut String, chunk: &str) {
-        if chunk.is_empty() {
-            return;
+    // so the line-level fallback reads like normal text. Process each line on
+    // its own: trimming across a newline would merge every lyric line into one.
+    fn strip_line(line: &str) -> String {
+        let regex = word_tag_regex();
+        fn push(out: &mut String, chunk: &str) {
+            if chunk.is_empty() {
+                return;
+            }
+            let boundary = out
+                .chars()
+                .last()
+                .map(|c| c.is_whitespace())
+                .unwrap_or(true);
+            out.push_str(if boundary { chunk.trim_start() } else { chunk });
         }
-        let boundary = out
-            .chars()
-            .last()
-            .map(|c| c.is_whitespace())
-            .unwrap_or(true);
-        out.push_str(if boundary { chunk.trim_start() } else { chunk });
+        let mut out = String::with_capacity(line.len());
+        let mut cursor = 0;
+        for tag in regex.find_iter(line) {
+            push(&mut out, &line[cursor..tag.start()]);
+            cursor = tag.end();
+        }
+        push(&mut out, &line[cursor..]);
+        out
     }
-    let mut line_level = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for tag in regex.find_iter(text) {
-        push(&mut line_level, &text[cursor..tag.start()]);
-        cursor = tag.end();
-    }
-    push(&mut line_level, &text[cursor..]);
+    let line_level = text.split('\n').map(strip_line).collect::<Vec<_>>().join("\n");
     (Some(text.to_string()), line_level)
 }
 
@@ -371,6 +377,17 @@ mod tests {
         let (word, line) = split_word_synced_lrc(plain);
         assert!(word.is_none());
         assert_eq!(line, plain);
+    }
+
+    #[test]
+    fn word_tag_stripping_never_merges_lines() {
+        let enhanced =
+            "[00:01.00] <00:01.00> hello <00:01.40> world\n[00:02.00] <00:02.00> bye <00:02.40>";
+        let (_, line) = split_word_synced_lrc(enhanced);
+        assert_eq!(
+            normalize_wrapped_text(&line),
+            "[00:01.00] hello world\n[00:02.00] bye"
+        );
     }
 
     #[test]
