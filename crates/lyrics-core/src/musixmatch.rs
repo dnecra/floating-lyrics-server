@@ -23,6 +23,14 @@ const BLOCKED_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 /// Upper bound for one lookup: token, both attempts and retries.
 const TOTAL_BUDGET_MS: u64 = 10_000;
 
+/// Adds word-synced lyrics to a provider result when available.
+fn with_word_synced(mut found: Value, word_synced: Option<String>) -> Value {
+    if let (Some(word), Some(object)) = (word_synced, found.as_object_mut()) {
+        object.insert("wordSyncedLyrics".into(), Value::String(word));
+    }
+    found
+}
+
 /// Refused clients get a `200` with an all-zero token instead of an error.
 fn is_placeholder_token(token: &str) -> bool {
     let mut chars = token.chars();
@@ -612,26 +620,38 @@ impl MusixmatchClient {
                 continue;
             }
             let delta = wanted.duration_delta(Self::track_length(&track));
-            let synced = if delta.map_or(true, |d| d <= track_match::SYNC_TOLERANCE_SECS)
-                && track_match::has_timestamps(subtitle_body)
-            {
-                subtitle_body
+            let duration_ok = delta.map_or(true, |d| d <= track_match::SYNC_TOLERANCE_SECS);
+            // Musixmatch can return enhanced LRC with per-word timestamps.
+            // Keep that as wordSyncedLyrics and use the line-level form as the
+            // regular synced fallback.
+            let (word_synced, line_level) = crate::lrc::split_word_synced_lrc(subtitle_body);
+            let synced = if duration_ok && track_match::has_timestamps(&line_level) {
+                line_level
             } else {
-                ""
+                String::new()
             };
+            let word_synced = if duration_ok { word_synced } else { None };
             let plain_lyrics = sanitize_plain_lyrics(lyrics_body);
-            if synced.is_empty() && plain_lyrics.is_empty() {
+            if synced.is_empty() && plain_lyrics.is_empty() && word_synced.is_none() {
                 continue;
             }
             let track_name = track.get("track_name").and_then(|v| v.as_str()).unwrap_or(title);
             let artist_name = track.get("artist_name").and_then(|v| v.as_str()).unwrap_or(artist);
-            let found = serde_json::json!({
-                "provider": "musixmatch",
-                "syncedLyrics": synced,
-                "plainLyrics": plain_lyrics,
-                "matchedCandidate": format!("{track_name} - {artist_name}"),
-            });
-            if !synced.is_empty() {
+            let found = with_word_synced(
+                serde_json::json!({
+                    "provider": "musixmatch",
+                    "syncedLyrics": synced,
+                    "plainLyrics": plain_lyrics,
+                    "matchedCandidate": format!("{track_name} - {artist_name}"),
+                }),
+                word_synced,
+            );
+            let has_synced = found.get("syncedLyrics").map(crate::js::js_truthy).unwrap_or(false);
+            let has_word_synced = found
+                .get("wordSyncedLyrics")
+                .map(crate::js::js_truthy)
+                .unwrap_or(false);
+            if has_synced || has_word_synced {
                 return Some(found);
             }
             plain_only.get_or_insert(found);
@@ -886,5 +906,17 @@ mod tests {
     fn sanitizes_plain_lyrics() {
         let text = "a\n\n\n\nb\n******* This Lyrics is NOT for Commercial use *******\ntrailer";
         assert_eq!(sanitize_plain_lyrics(text), "a\n\nb");
+    }
+
+    #[test]
+    fn keeps_word_synced_lyrics() {
+        let found = with_word_synced(
+            json!({"syncedLyrics": "[00:01.00] hi"}),
+            Some("[00:01.00] <00:01.00> hi".to_string()),
+        );
+        assert_eq!(found["wordSyncedLyrics"], json!("[00:01.00] <00:01.00> hi"));
+
+        let found = with_word_synced(json!({"syncedLyrics": "x"}), None);
+        assert!(found.get("wordSyncedLyrics").is_none());
     }
 }

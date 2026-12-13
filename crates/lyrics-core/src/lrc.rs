@@ -25,6 +25,24 @@ fn lrc_line_regex() -> &'static Regex {
     })
 }
 
+fn word_tag_regex() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"<\s*[0-9]+:[0-9]+(?:\.[0-9]+)?\s*>").expect("valid word tag regex")
+    })
+}
+
+/// Enhanced LRC carries per-word timestamps (`<mm:ss.xx>`). Returns the
+/// word-synced source when present plus a line-level fallback with the word
+/// tags stripped.
+pub fn split_word_synced_lrc(text: &str) -> (Option<String>, String) {
+    if !word_tag_regex().is_match(text) {
+        return (None, text.to_string());
+    }
+    let line_level = word_tag_regex().replace_all(text, "").to_string();
+    (Some(text.to_string()), line_level)
+}
+
 /// `parseSyncedLyricsForRomanization(source)`.
 pub fn parse_synced_lyrics_for_romanization(source: Option<&Value>) -> Vec<SyncedLine> {
     let Some(source) = source else {
@@ -276,6 +294,19 @@ mod tests {
         // 1-digit fraction divides by 100, not 1000.
         assert_eq!(lines[1].time, 62.05);
         assert_eq!(lines[1].source_index, 2);
+    }
+
+    #[test]
+    fn splits_word_synced_enhanced_lrc() {
+        let enhanced = "[00:01.00] <00:01.00> hello <00:01.40> world\n[00:02.00] bye";
+        let (word, line) = split_word_synced_lrc(enhanced);
+        assert_eq!(word.as_deref(), Some(enhanced));
+        assert_eq!(line, "[00:01.00]  hello  world\n[00:02.00] bye");
+
+        let plain = "[00:01.00] hello";
+        let (word, line) = split_word_synced_lrc(plain);
+        assert!(word.is_none());
+        assert_eq!(line, plain);
     }
 
     #[test]

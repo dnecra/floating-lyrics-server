@@ -714,11 +714,18 @@ impl Pipeline {
                 if let Some(matched) = mm.get("matchedCandidate").and_then(|v| v.as_str()) {
                     matched_candidate = Some(matched.to_string());
                 }
+                let word_synced = mm
+                    .get("wordSyncedLyrics")
+                    .map(js::js_truthy)
+                    .unwrap_or(false);
                 data = Some(with_lyrics_provider(&mm, &provider));
                 crate::log::log_event(
                     "info",
                     "LYRICS",
-                    &format!("Using Musixmatch lyrics for: {title} by {artist}"),
+                    &format!(
+                        "Using Musixmatch{} lyrics for: {title} by {artist}",
+                        if word_synced { " word-synced" } else { "" }
+                    ),
                 );
             } else if let Some(lrclib) = lrclib_data {
                 provider = "lrclib".into();
@@ -885,17 +892,22 @@ impl Pipeline {
             }
         }
         if let Some(musixmatch) = musixmatch_candidate {
-            if musixmatch
+            let has_synced = musixmatch
                 .get("syncedLyrics")
                 .map(js::js_truthy)
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            let has_word_synced = musixmatch
+                .get("wordSyncedLyrics")
+                .map(js::js_truthy)
+                .unwrap_or(false);
+            if has_synced || has_word_synced {
                 let item = json!({
                     "provider": "musixmatch",
                     "artistName": artist,
                     "trackName": title,
                     "duration": duration,
                     "syncedLyrics": musixmatch.get("syncedLyrics").cloned().unwrap_or(Value::Null),
+                    "wordSyncedLyrics": musixmatch.get("wordSyncedLyrics").cloned().unwrap_or(Value::Null),
                     "plainLyrics": musixmatch.get("plainLyrics").cloned().unwrap_or(Value::String(String::new())),
                 });
                 let matched = musixmatch
@@ -906,6 +918,15 @@ impl Pipeline {
                 push_candidate(item, matched);
             }
         }
+        // Word-synced lyrics are the richest form: rank them first (stable
+        // sort, so every other candidate keeps its provider order).
+        candidate_map.sort_by_key(|(_, item, _)| {
+            if item.get("wordSyncedLyrics").map(js::js_truthy).unwrap_or(false) {
+                0
+            } else {
+                1
+            }
+        });
         candidate_map
             .into_iter()
             .map(|(_, item, matched)| (item, matched))
