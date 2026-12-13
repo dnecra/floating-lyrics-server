@@ -6,6 +6,7 @@ pub mod js;
 pub mod language;
 pub mod log;
 pub mod lrc;
+pub mod lrc_red;
 pub mod lrclib;
 pub mod matching;
 pub mod pipeline;

@@ -22,6 +22,7 @@ use static_files::LyricsPage;
 use lyrics_core::cache::{CacheNaming, LyricsCache, RomanizationCache, TranslationCache};
 use lyrics_core::js;
 use lyrics_core::lrc::normalize_line_breaks;
+use lyrics_core::lrc_red::LrcRedClient;
 use lyrics_core::lrclib::LrclibClient;
 use lyrics_core::pipeline::Pipeline;
 use lyrics_core::romanization::Romanizer;
@@ -58,10 +59,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Providers -------------------------------------------------------------
     let romanizer: Arc<dyn Romanizer> = Arc::new(lyrics_romanize::engine());
+    let lrc_red = LrcRedClient::new(config.lrc_red_base_url.clone());
     let lrclib = LrclibClient::new(config.lrclib_base_url.clone());
     let translate = TranslateClient::new(config.translate_base_url.clone());
     let pipeline = Arc::new(Pipeline::new(
         romanizer,
+        lrc_red,
         lrclib,
         translate,
         Arc::clone(&lyrics_cache),

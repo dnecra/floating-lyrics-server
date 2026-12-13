@@ -106,6 +106,7 @@ pub struct Config {
     pub public_dir: PathBuf,
     pub lyrics_dir: PathBuf,
     pub image: ImageProxyConfig,
+    pub lrc_red_base_url: String,
     pub lrclib_base_url: String,
     pub translate_base_url: String,
     pub smtc_source: Option<String>,
@@ -167,6 +168,8 @@ impl Config {
                 .map(PathBuf::from)
                 .unwrap_or_else(default_lyrics_dir),
         );
+        let lrc_red_base_url =
+            env_string("LRC_RED_BASE_URL").unwrap_or_else(|| "https://lrc.red".to_string());
         let lrclib_base_url =
             env_string("LRCLIB_BASE_URL").unwrap_or_else(|| "https://lrclib.net".to_string());
         let translate_base_url = env_string("TRANSLATE_BASE_URL")
@@ -202,6 +205,7 @@ impl Config {
             public_dir,
             lyrics_dir,
             image: ImageProxyConfig::from_env(),
+            lrc_red_base_url,
             lrclib_base_url,
             translate_base_url,
             smtc_source,

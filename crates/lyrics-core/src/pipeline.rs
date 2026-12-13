@@ -17,14 +17,16 @@ use crate::js;
 use crate::language::{
     get_translation_language_meta, should_translate_lyric_line, TranslationLanguageMeta,
 };
+use crate::lrc_red::LrcRedClient;
 use crate::lrclib::LrclibClient;
 use crate::lrc::{
-    normalize_lyrics_data_for_cache, parse_synced_lyrics_for_romanization, SyncedLine,
+    has_timed_lines, normalize_lyrics_data_for_cache, parse_synced_lyrics_for_romanization,
+    split_word_synced_lrc, SyncedLine,
 };
 use crate::matching::{
     build_lyrics_candidate_key, build_lyrics_data_from_candidate, filter_lyrics_results,
-    get_lyrics_provider, has_synced_lyrics, is_lyrics_candidate_usable,
-    normalize_title_for_lyrics_fallback, select_best_match, with_lyrics_provider,
+    get_lyrics_provider, has_synced_lyrics, is_lyrics_candidate_usable, lyric_sync,
+    normalize_title_for_lyrics_fallback, select_best_match, with_lyrics_provider, LyricSync,
 };
 use crate::romanization::{
     attach_romanization_payload, build_romanized_lyrics_data, is_romanizable_lyrics_data,
@@ -33,6 +35,9 @@ use crate::romanization::{
 use crate::translation::TranslateClient;
 
 pub type Broadcast = Arc<dyn Fn(Value) + Send + Sync>;
+
+/// How many lrc.red search hits get their LRC downloaded per query.
+const LRC_RED_MAX_LOOKUPS: usize = 4;
 
 #[derive(Debug, Clone, Default)]
 pub struct FetchOptions {
@@ -163,6 +168,9 @@ impl SingleFlight {
 
 pub struct Pipeline {
     pub romanizer: Arc<dyn Romanizer>,
+    /// Primary lyrics provider.
+    pub lrc_red: LrcRedClient,
+    /// Fallback provider.
     pub lrclib: LrclibClient,
     pub translate: TranslateClient,
     pub lyrics_cache: Arc<LyricsCache>,
@@ -176,6 +184,7 @@ impl Pipeline {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         romanizer: Arc<dyn Romanizer>,
+        lrc_red: LrcRedClient,
         lrclib: LrclibClient,
         translate: TranslateClient,
         lyrics_cache: Arc<LyricsCache>,
@@ -184,6 +193,7 @@ impl Pipeline {
     ) -> Self {
         Self {
             romanizer,
+            lrc_red,
             lrclib,
             translate,
             lyrics_cache,
@@ -456,11 +466,7 @@ impl Pipeline {
                 return None;
             }
             let best_match = select_best_match(&filtered, duration)?;
-            let has_synced = best_match
-                .get("syncedLyrics")
-                .map(js::js_truthy)
-                .unwrap_or(false)
-                || best_match.get("syncLyrics").map(js::js_truthy).unwrap_or(false);
+            let has_synced = lyric_sync(&best_match).is_synced();
             let best_duration = best_match
                 .get("duration")
                 .map(js::js_number)
@@ -479,6 +485,91 @@ impl Pipeline {
             Some((best_match, format!("{candidate}{matched_suffix}")))
         });
         join_all(futures).await.into_iter().flatten().next()
+    }
+
+    // ----- lrc.red search ------------------------------------------------
+
+    /// All timed lrc.red candidates for one artist/title query. Untimed/plain
+    /// text is dropped; enhanced LRC is split into word + line sync.
+    async fn lrc_red_candidates_for_artist(
+        &self,
+        artist: &str,
+        title: &str,
+        duration: f64,
+    ) -> Vec<Value> {
+        let query = format!("{title} {artist}");
+        let safe_query = [lrc_red_search_safe(title), lrc_red_search_safe(artist)]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut hits = self.lrc_red.search(&query).await.unwrap_or_default();
+        if hits.is_empty() && safe_query != query {
+            // lrc.red's tokenizer returns nothing for apostrophes
+            // ("Please Don't Call"), so retry without punctuation.
+            hits = self.lrc_red.search(&safe_query).await.unwrap_or_default();
+        }
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        // Map lrc.red's hit shape onto the fields the matching helpers know,
+        // so artist/title/duration filtering is shared with LRCLIB.
+        let mapped: Vec<Value> = hits
+            .iter()
+            .map(|hit| {
+                json!({
+                    "provider": "lrc.red",
+                    "trackName": hit.get("title").cloned().unwrap_or(Value::Null),
+                    "artistName": hit.get("artist").cloned().unwrap_or(Value::Null),
+                    "albumName": hit.get("album").cloned().unwrap_or(Value::Null),
+                    "duration": hit.get("duration").cloned().unwrap_or(Value::Null),
+                    "isrc": hit.get("isrc").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+        let filtered = filter_lyrics_results(&mapped, artist, title, duration);
+        let lookups = filtered
+            .into_iter()
+            .take(LRC_RED_MAX_LOOKUPS)
+            .map(|hit| async move {
+                let isrc = hit.get("isrc").and_then(|value| value.as_str())?.to_string();
+                let text = self.lrc_red.lyrics(&isrc).await?;
+                let (word_sync, line_sync) = split_word_synced_lrc(&text);
+                if !has_timed_lines(&line_sync) {
+                    return None;
+                }
+                let mut object = hit.as_object().cloned()?;
+                object.insert("syncedLyrics".into(), Value::String(line_sync));
+                if let Some(word_sync) = word_sync {
+                    object.insert("wordSyncedLyrics".into(), Value::String(word_sync));
+                }
+                let candidate = Value::Object(object);
+                // Never let a badly duration-matched hit beat the right song
+                // just because it happens to be word-synced.
+                if !is_lyrics_candidate_usable(&candidate, duration) {
+                    return None;
+                }
+                Some(candidate)
+            });
+        join_all(lookups).await.into_iter().flatten().collect()
+    }
+
+    /// Best timed lrc.red match: word-synced first, then line-synced.
+    async fn find_lrc_red_candidate(
+        &self,
+        artist_candidates: &[String],
+        title: &str,
+        duration: f64,
+    ) -> Option<(Value, String)> {
+        for artist in artist_candidates {
+            let candidates = self
+                .lrc_red_candidates_for_artist(artist, title, duration)
+                .await;
+            if let Some(best) = select_best_match(&candidates, duration) {
+                return Some((best, artist.clone()));
+            }
+        }
+        None
     }
 
     // ----- public API ---------------------------------------------------
@@ -603,63 +694,92 @@ impl Pipeline {
         let cleaned_title = normalize_title_for_lyrics_fallback(title);
         let should_try_cleaned = !cleaned_title.is_empty() && cleaned_title != title;
 
-        let (album_match, no_album_match, cleaned_match) = futures::join!(
-            self.find_lyrics_in_search_pass(&artist_candidates, title, album, duration, ""),
-            self.find_lyrics_in_search_pass(&artist_candidates, title, "", duration, " (no-album)"),
-            async {
-                if should_try_cleaned {
-                    self.find_lyrics_in_search_pass(
-                        &artist_candidates,
-                        &cleaned_title,
-                        "",
-                        duration,
-                        &format!(" (cleaned-title: {cleaned_title})"),
-                    )
-                    .await
-                } else {
-                    None
-                }
-            }
-        );
-
-        let mut matched_candidate: Option<String> = None;
-        let provider = "lrclib";
-        let mut data = None;
-        if let Some((best_match, matched)) = album_match.or(no_album_match).or(cleaned_match.clone()) {
-            if cleaned_match.is_some() && matched.contains("cleaned-title") {
+        // lrc.red is the primary provider. LRCLIB is consulted only when
+        // lrc.red has nothing, or when lrc.red only has line-synced lyrics and
+        // LRCLIB might have word-synced ones: word sync always wins.
+        let mut lrc_red_match = self
+            .find_lrc_red_candidate(&artist_candidates, title, duration)
+            .await;
+        if lrc_red_match.is_none() && should_try_cleaned {
+            lrc_red_match = self
+                .find_lrc_red_candidate(&artist_candidates, &cleaned_title, duration)
+                .await;
+            if lrc_red_match.is_some() {
                 crate::log::log_once(
                     "LYRICS",
                     &format!("Retrying with cleaned title: \"{cleaned_title}\""),
                 );
             }
-            let mut source = Map::new();
-            if let Some(synced) = best_match.get("syncedLyrics") {
-                source.insert("syncedLyrics".into(), synced.clone());
-            }
-            if let Some(plain) = best_match.get("plainLyrics") {
-                source.insert("plainLyrics".into(), plain.clone());
-            }
-            let lrclib_data = normalize_lyrics_data_for_cache(&Value::Object(source));
-            if has_synced_lyrics(&lrclib_data) {
-                matched_candidate = Some(matched);
-                crate::log::log_event(
-                    "info",
-                    "LYRICS",
-                    &format!("Using LRCLib lyrics for: {title} by {artist}"),
-                );
-                data = Some(with_lyrics_provider(&lrclib_data, provider));
+        }
+        let lrc_red_is_word = lrc_red_match
+            .as_ref()
+            .map(|(item, _)| lyric_sync(item) == LyricSync::Word)
+            .unwrap_or(false);
+
+        let mut lrclib_match = None;
+        if !lrc_red_is_word {
+            let (album_match, no_album_match, cleaned_match) = futures::join!(
+                self.find_lyrics_in_search_pass(&artist_candidates, title, album, duration, ""),
+                self.find_lyrics_in_search_pass(&artist_candidates, title, "", duration, " (no-album)"),
+                async {
+                    if should_try_cleaned {
+                        self.find_lyrics_in_search_pass(
+                            &artist_candidates,
+                            &cleaned_title,
+                            "",
+                            duration,
+                            &format!(" (cleaned-title: {cleaned_title})"),
+                        )
+                        .await
+                    } else {
+                        None
+                    }
+                }
+            );
+            lrclib_match = album_match.or(no_album_match).or(cleaned_match.clone());
+            if let Some((_, matched)) = &lrclib_match {
+                if cleaned_match.is_some() && matched.contains("cleaned-title") {
+                    crate::log::log_once(
+                        "LYRICS",
+                        &format!("Retrying with cleaned title: \"{cleaned_title}\""),
+                    );
+                }
             }
         }
 
-        let data = data?;
-        // Plain (unsynced) lyrics are never served.
-        if !has_synced_lyrics(&data) {
+        // Prefer the richer sync level; lrc.red wins ties as the primary.
+        let (best_match, matched, provider) = match (lrc_red_match, lrclib_match) {
+            (Some((red, red_matched)), Some((lib, lib_matched))) => {
+                if lyric_sync(&lib) < lyric_sync(&red) {
+                    (lib, lib_matched, "lrclib")
+                } else {
+                    (red, red_matched, "lrc.red")
+                }
+            }
+            (Some((red, red_matched)), None) => (red, red_matched, "lrc.red"),
+            (None, Some((lib, lib_matched))) => (lib, lib_matched, "lrclib"),
+            (None, None) => return None,
+        };
+        let matched_candidate = Some(matched);
+
+        // Word-synced first, then line-synced. Plain lyrics are never kept.
+        let lyrics_data = build_lyrics_data_from_candidate(&best_match);
+        if !has_synced_lyrics(&lyrics_data) {
             crate::log::log_once(
                 "LYRICS",
                 &format!("No synced lyrics found for: {title} by {artist}"),
             );
             return None;
         }
+        crate::log::log_event(
+            "info",
+            "LYRICS",
+            &format!(
+                "Using {} lyrics for: {title} by {artist}",
+                if provider == "lrc.red" { "lrc.red" } else { "LRCLib" }
+            ),
+        );
+        let data = with_lyrics_provider(&lyrics_data, provider);
         let entry = Arc::new(lyrics_cache_entry(
             video_id,
             &data,
@@ -761,18 +881,36 @@ impl Pipeline {
         });
         let search_results = join_all(search_futures).await;
 
+        let mut lrc_red_tasks: Vec<(String, String)> = vec![(title.to_string(), String::new())];
+        if !cleaned_title.is_empty() && cleaned_title != title {
+            lrc_red_tasks.push((
+                cleaned_title.clone(),
+                format!(" (cleaned-title: {cleaned_title})"),
+            ));
+        }
+        let artist_candidates_ref = &artist_candidates;
+        let lrc_red_futures = lrc_red_tasks.iter().map(|(search_title, suffix)| async move {
+            let per_artist = artist_candidates_ref.iter().map(|artist| async move {
+                self.lrc_red_candidates_for_artist(artist, search_title, duration)
+                    .await
+                    .into_iter()
+                    .map(|item| (item, format!("{artist}{suffix}")))
+                    .collect::<Vec<_>>()
+            });
+            join_all(per_artist)
+                .await
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        });
+        let lrc_red_results = join_all(lrc_red_futures).await;
+
         let mut candidate_map: Vec<(String, Value, String)> = Vec::new();
         let mut push_candidate = |item: Value, matched: String| {
             if !is_lyrics_candidate_usable(&item, duration) {
                 return;
             }
-            let has_synced = item.get("syncedLyrics").map(js::js_truthy).unwrap_or(false)
-                || item.get("syncLyrics").map(js::js_truthy).unwrap_or(false)
-                || item
-                    .get("wordSyncedLyrics")
-                    .map(js::js_truthy)
-                    .unwrap_or(false);
-            if !has_synced {
+            if !lyric_sync(&item).is_synced() {
                 return;
             }
             let key = build_lyrics_candidate_key(&item);
@@ -781,6 +919,12 @@ impl Pipeline {
             }
             candidate_map.push((key, item, matched));
         };
+        // lrc.red is the primary provider, so its candidates come first.
+        for task_results in lrc_red_results {
+            for (item, matched) in task_results {
+                push_candidate(item, matched);
+            }
+        }
         for task_results in search_results {
             for (item, matched) in task_results {
                 push_candidate(item, matched);
@@ -788,13 +932,7 @@ impl Pipeline {
         }
         // Word-synced lyrics are the richest form: rank them first (stable
         // sort, so every other candidate keeps its provider order).
-        candidate_map.sort_by_key(|(_, item, _)| {
-            if item.get("wordSyncedLyrics").map(js::js_truthy).unwrap_or(false) {
-                0
-            } else {
-                1
-            }
-        });
+        candidate_map.sort_by_key(|(_, item, _)| lyric_sync(item));
         candidate_map
             .into_iter()
             .map(|(_, item, matched)| (item, matched))
@@ -882,6 +1020,28 @@ impl Pipeline {
     }
 }
 
+/// lrc.red's search is token based and its tokenizer drops queries that
+/// contain apostrophes ("Please Don't Call" matches nothing). Keep letters
+/// and digits, remove apostrophes, and turn other punctuation into spaces.
+fn lrc_red_search_safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.chars() {
+        match c {
+            '\'' | '\u{2019}' => {}
+            c if c.is_alphanumeric() => {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(c);
+            }
+            _ => pending_space = true,
+        }
+    }
+    out
+}
+
 fn artist_split_regex() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i),|&| and |;").expect("valid artist split regex"))
@@ -909,6 +1069,16 @@ mod tests {
     fn artist_splitting_matches_js() {
         assert_eq!(split_artists("A, B & C and D; E"), vec!["A", "B", "C", "D", "E"]);
         assert_eq!(split_artists("Anderson .Paak"), vec!["Anderson .Paak"]);
+    }
+
+    #[test]
+    fn lrc_red_queries_strip_apostrophes() {
+        assert_eq!(
+            lrc_red_search_safe("Merry Christmas, Please Don't Call"),
+            "Merry Christmas Please Dont Call"
+        );
+        assert_eq!(lrc_red_search_safe("Guns N\u{2019} Roses"), "Guns N Roses");
+        assert_eq!(lrc_red_search_safe("Song (Live) - 2024"), "Song Live 2024");
     }
 
     #[test]
@@ -993,6 +1163,7 @@ mod tests {
 
         let pipeline = Pipeline::new(
             Arc::new(DetectEs),
+            LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
             TranslateClient::new(format!("{mock}/translate_a")),
             Arc::new(LyricsCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
@@ -1065,6 +1236,7 @@ mod tests {
         let mock = spawn_mock(vec![]).await;
         let pipeline = Pipeline::new(
             Arc::new(DetectEs),
+            LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
             TranslateClient::new(format!("{mock}/translate_a")),
             Arc::new(cache),
@@ -1092,6 +1264,7 @@ mod tests {
         let naming = Arc::new(CacheNaming::new());
         let pipeline = Pipeline::new(
             Arc::new(DetectEs),
+            LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
             TranslateClient::new(format!("{mock}/translate_a")),
             Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
@@ -1121,5 +1294,94 @@ mod tests {
         .await;
         assert!(!result.success);
         assert!(result.data.is_none());
+    }
+
+    fn lrc_red_search_route(isrc: &str) -> (&'static str, String) {
+        (
+            "/search.json",
+            json!({"hits": [{
+                "isrc": isrc,
+                "title": "Song",
+                "artist": "Artist",
+                "album": "Album",
+                "duration": 200
+            }]})
+            .to_string(),
+        )
+    }
+
+    fn word_synced_lrc() -> &'static str {
+        "[00:01.00] <00:01.00> hello <00:01.50> world\n[00:02.00] bye"
+    }
+
+    #[tokio::test]
+    async fn lrc_red_is_primary_and_word_sync_survives_the_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrics-pipeline-lrc-red-{}",
+            crate::cache::now_ms()
+        ));
+        let mock = spawn_mock(vec![
+            lrc_red_search_route("GBAYE9200070"),
+            ("/s/GBAYE9200070.lrc", word_synced_lrc().to_string()),
+            lrclib_route(json!([{
+                "trackName": "Song", "artistName": "Artist", "duration": 200,
+                "syncedLyrics": "[00:01.00] lrclib line"
+            }])),
+            (
+                "/translate_a/single",
+                json!([[["[[LYRICS_LINE_0000]] hola"]]]).to_string(),
+            ),
+        ])
+        .await;
+        let naming = Arc::new(CacheNaming::new());
+        let pipeline = Pipeline::new(
+            Arc::new(DetectEs),
+            LrcRedClient::new(mock.clone()),
+            LrclibClient::new(mock.clone()),
+            TranslateClient::new(format!("{mock}/translate_a")),
+            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
+        );
+        let result = pipeline
+            .fetch_lyrics("red", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.provider, "lrc.red");
+        let data = result.data.unwrap();
+        assert_eq!(data["wordSyncedLyrics"], json!(word_synced_lrc()));
+        assert_eq!(data["syncedLyrics"], json!("[00:01.00] hello world\n[00:02.00] bye"));
+
+        let raw = tokio::fs::read_to_string(dir.join("artist-song-red.json"))
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["provider"], json!("lrc.red"));
+        assert_eq!(parsed["data"]["wordSyncedLyrics"], json!(word_synced_lrc()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn word_synced_lrclib_beats_line_synced_lrc_red() {
+        let result = fetch_with_mock(
+            "word-over-line",
+            vec![
+                lrc_red_search_route("GBAYE9200070"),
+                ("/s/GBAYE9200070.lrc", "[00:01.00] line one\n[00:02.00] line two".to_string()),
+                lrclib_route(json!([{
+                    "trackName": "Song", "artistName": "Artist", "duration": 200,
+                    "syncedLyrics": word_synced_lrc()
+                }])),
+                (
+                    "/translate_a/single",
+                    json!([[["[[LYRICS_LINE_0000]] hola"]]]).to_string(),
+                ),
+            ],
+        )
+        .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.provider, "lrclib");
+        let data = result.data.unwrap();
+        assert_eq!(data["wordSyncedLyrics"], json!(word_synced_lrc()));
     }
 }

@@ -9,6 +9,74 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_object().and_then(|o| o.get(key))
 }
 
+/// How precisely a lyric payload is timed, following lrc.red's model: its
+/// track JSON reports `sync` as `"word"`, `"line"` or `"none"`, and its TTML
+/// uses the same names as timing values.
+///
+/// The ordering is deliberate: `Word < Line < None`, so sorting by the enum
+/// puts word-synced lyrics first and plain text last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LyricSync {
+    Word,
+    Line,
+    None,
+}
+
+impl LyricSync {
+    /// Parses lrc.red's track `sync` field.
+    pub fn from_track_sync(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "word" => Self::Word,
+            "line" => Self::Line,
+            _ => Self::None,
+        }
+    }
+
+    /// Parses lrc.red's TTML `lrc:timing` attribute (`Word`/`Line`/`None`).
+    pub fn from_ttml_timing(value: &str) -> Self {
+        Self::from_track_sync(value)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Word => "word",
+            Self::Line => "line",
+            Self::None => "none",
+        }
+    }
+
+    pub fn is_synced(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// The sync level of a lyric record or candidate, in lrc.red's terms.
+///
+/// Word-synced payloads win, then line-synced ones. Enhanced LRC stored under
+/// `syncedLyrics` counts as word-synced even before it is split.
+pub fn lyric_sync(item: &Value) -> LyricSync {
+    let truthy = |key: &str| field(item, key).map(js::js_truthy).unwrap_or(false);
+    if truthy("wordSyncedLyrics") || truthy("wordSyncLyrics") || truthy("wordSynced") {
+        return LyricSync::Word;
+    }
+    let synced = ["syncLyrics", "syncedLyrics", "synced"]
+        .into_iter()
+        .find(|key| truthy(key));
+    if let Some(key) = synced {
+        if let Some(Value::String(text)) = field(item, key) {
+            if crate::lrc::has_word_sync_tags(text) {
+                return LyricSync::Word;
+            }
+            // Plain text stashed under a synced field is still plain lyrics.
+            if !crate::lrc::has_timed_lines(text) {
+                return LyricSync::None;
+            }
+        }
+        return LyricSync::Line;
+    }
+    LyricSync::None
+}
+
 fn string_field(value: &Value, key: &str) -> String {
     js_string_or_empty(field(value, key))
 }
@@ -49,11 +117,6 @@ pub fn compute_title_match_score(search_title: &str, candidate_title: &str) -> f
         score += 1.5;
     }
     score
-}
-
-fn has_synced_fields(item: &Value) -> bool {
-    field(item, "syncedLyrics").map(js::js_truthy).unwrap_or(false)
-        || field(item, "syncLyrics").map(js::js_truthy).unwrap_or(false)
 }
 
 fn duration_of(item: &Value) -> f64 {
@@ -137,13 +200,9 @@ pub fn filter_lyrics_results(
         if score_delta.abs() > 0.01 {
             return score_delta;
         }
-        let a_has_synced = has_synced_fields(a);
-        let b_has_synced = has_synced_fields(b);
-        if a_has_synced && !b_has_synced {
-            return -1.0;
-        }
-        if !a_has_synced && b_has_synced {
-            return 1.0;
+        let sync_delta = lyric_sync(a) as i32 - lyric_sync(b) as i32;
+        if sync_delta != 0 {
+            return sync_delta as f64;
         }
         let a_duration = duration_of(a);
         let b_duration = duration_of(b);
@@ -174,11 +233,16 @@ pub fn select_best_match(candidates: &[Value], search_duration: f64) -> Option<V
     }
     let mut synced: Vec<Value> = candidates
         .iter()
-        .filter(|item| has_synced_fields(item))
+        .filter(|item| lyric_sync(item).is_synced())
         .cloned()
         .collect();
     if !synced.is_empty() {
         js::js_sort_by(&mut synced, |a, b| {
+            // Word-synced lyrics first, then line-synced ones.
+            let sync_delta = lyric_sync(a) as i32 - lyric_sync(b) as i32;
+            if sync_delta != 0 {
+                return sync_delta as f64;
+            }
             let score_delta = get_f64(b, "__titleMatchScore") - get_f64(a, "__titleMatchScore");
             if score_delta.abs() > 0.01 {
                 return score_delta;
@@ -254,9 +318,7 @@ pub fn with_lyrics_provider(data: &Value, provider: &str) -> Value {
 }
 
 pub fn has_synced_lyrics(data: &Value) -> bool {
-    field(data, "syncedLyrics").map(js::js_truthy).unwrap_or(false)
-        || field(data, "syncLyrics").map(js::js_truthy).unwrap_or(false)
-        || field(data, "wordSyncedLyrics").map(js::js_truthy).unwrap_or(false)
+    lyric_sync(data).is_synced()
 }
 
 pub fn has_any_lyrics(data: &Value) -> bool {
@@ -282,15 +344,15 @@ pub fn build_lyrics_candidate_key(item: &Value) -> String {
         value.trim().to_lowercase()
     };
     let duration = duration_of(item);
-    let synced = has_synced_fields(item);
+    let sync = lyric_sync(item);
     let plain = field(item, "plainLyrics").map(js::js_truthy).unwrap_or(false);
-    serde_json::json!([provider, artist, title, duration, synced, plain]).to_string()
+    serde_json::json!([provider, artist, title, duration, sync.as_str(), plain]).to_string()
 }
 
 /// `isLyricsCandidateUsable(item, duration)`.
 pub fn is_lyrics_candidate_usable(item: &Value, duration: f64) -> bool {
     let item_duration = duration_of(item);
-    if has_synced_fields(item) {
+    if lyric_sync(item).is_synced() {
         if duration > 0.0 && item_duration != 0.0 && (item_duration - duration).abs() > 15.0 {
             return false;
         }
@@ -302,17 +364,27 @@ pub fn is_lyrics_candidate_usable(item: &Value, duration: f64) -> bool {
 }
 
 /// `buildLyricsDataFromCandidate(item)`.
+///
+/// Only timed lyrics are carried over: word-synced first, then line-synced.
+/// Plain lyrics are blocked here, not just later in the pipeline.
 pub fn build_lyrics_data_from_candidate(item: &Value) -> Value {
     let mut object = Map::new();
     object.insert(
         "provider".into(),
         Value::String(get_lyrics_provider(&[Some(item)])),
     );
-    object.insert(
-        "syncedLyrics".into(),
-        field(item, "syncedLyrics").cloned().unwrap_or(Value::Null),
-    );
-    object.insert("plainLyrics".into(), Value::String(String::new()));
+    for key in ["wordSyncedLyrics", "wordSyncLyrics", "wordSynced"] {
+        if let Some(value) = field(item, key) {
+            object.insert("wordSyncedLyrics".into(), value.clone());
+            break;
+        }
+    }
+    for key in ["syncLyrics", "syncedLyrics", "synced"] {
+        if let Some(value) = field(item, key) {
+            object.insert("syncedLyrics".into(), value.clone());
+            break;
+        }
+    }
     crate::lrc::normalize_lyrics_data_for_cache(&Value::Object(object))
 }
 
@@ -320,6 +392,34 @@ pub fn build_lyrics_data_from_candidate(item: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sync_model_follows_lrc_red() {
+        assert_eq!(LyricSync::from_track_sync("word"), LyricSync::Word);
+        assert_eq!(LyricSync::from_track_sync("line"), LyricSync::Line);
+        assert_eq!(LyricSync::from_track_sync("none"), LyricSync::None);
+        assert_eq!(LyricSync::from_ttml_timing("Word"), LyricSync::Word);
+        assert!(LyricSync::Word < LyricSync::Line);
+        assert!(LyricSync::Line < LyricSync::None);
+
+        assert_eq!(
+            lyric_sync(&json!({"wordSyncedLyrics": "[00:01.00] <00:01.00> a"})),
+            LyricSync::Word
+        );
+        assert_eq!(
+            lyric_sync(&json!({"syncedLyrics": "[00:01.00] a"})),
+            LyricSync::Line
+        );
+        // Plain text under a synced field is still plain lyrics.
+        assert_eq!(
+            lyric_sync(&json!({"syncedLyrics": "just words"})),
+            LyricSync::None
+        );
+        assert_eq!(
+            lyric_sync(&json!({"plainLyrics": "just words"})),
+            LyricSync::None
+        );
+    }
 
     #[test]
     fn title_normalization() {

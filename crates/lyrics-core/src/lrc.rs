@@ -32,6 +32,24 @@ fn word_tag_regex() -> &'static Regex {
     })
 }
 
+/// Whether `text` carries enhanced-LRC word timestamps (`<mm:ss.xx>`).
+pub fn has_word_sync_tags(text: &str) -> bool {
+    word_tag_regex().is_match(text)
+}
+
+/// Lenient timed-line detector: unlike the parser it accepts `[mm:ss]` with
+/// no fraction, because other providers emit that form.
+fn timed_line_regex() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[[0-9]+:[0-9]+(?:\.[0-9]+)?\]").expect("valid timed line regex"))
+}
+
+/// Whether `text` has at least one timed LRC line (`[mm:ss.xx]` or
+/// `[mm:ss]`). Plain, untimed lyrics fail this check.
+pub fn has_timed_lines(text: &str) -> bool {
+    timed_line_regex().is_match(text)
+}
+
 /// Enhanced LRC carries per-word timestamps (`<mm:ss.xx>`). Returns the
 /// word-synced source when present plus a line-level fallback with the word
 /// tags stripped.
@@ -183,11 +201,17 @@ pub fn normalize_lyrics_data_for_cache(data: &Value) -> Value {
         nested(data, "syncedLyrics"),
         nested(data, "synced"),
     ]);
-    let word_synced_source = first_truthy(&[
+    let explicit_word_sync = first_truthy(&[
         nested(data, "wordSyncedLyrics"),
         nested(data, "wordSyncLyrics"),
         nested(data, "wordSynced"),
-    ]);
+    ])
+    .and_then(|value| value.as_str())
+    .map(str::to_string);
+    // Enhanced LRC stored under syncedLyrics still carries word timings: keep
+    // them as wordSyncedLyrics and store the stripped text as the line-level
+    // fallback, so the cache never loses word sync.
+    let mut derived_word_sync: Option<String> = None;
 
     match synced_source {
         Some(Value::Array(lines)) if !lines.is_empty() => {
@@ -200,7 +224,8 @@ pub fn normalize_lyrics_data_for_cache(data: &Value) -> Value {
                     let sec = (safe_time % 60.0).floor() as i64;
                     let hundredths = ((safe_time - safe_time.floor()) * 100.0).floor() as i64;
                     let text = js_string_or_empty(nested(line, "text"));
-                    format!("[{}:{}.{}] {}", pad2(min), pad2(sec), pad2(hundredths), text)                })
+                    format!("[{}:{}.{}] {}", pad2(min), pad2(sec), pad2(hundredths), text)
+                })
                 .collect();
             normalized.insert(
                 "syncedLyrics".into(),
@@ -208,17 +233,36 @@ pub fn normalize_lyrics_data_for_cache(data: &Value) -> Value {
             );
         }
         Some(Value::String(text)) if !text.trim().is_empty() => {
-            normalized.insert("syncedLyrics".into(), Value::String(normalize_wrapped_text(text)));
+            let (word_sync, line_sync) = split_word_synced_lrc(text);
+            derived_word_sync = word_sync;
+            normalized.insert(
+                "syncedLyrics".into(),
+                Value::String(normalize_wrapped_text(&line_sync)),
+            );
         }
         _ => {}
     }
 
-    if let Some(Value::String(text)) = word_synced_source {
+    if let Some(text) = explicit_word_sync.or(derived_word_sync) {
         if !text.trim().is_empty() {
             normalized.insert(
                 "wordSyncedLyrics".into(),
-                Value::String(normalize_wrapped_text(text)),
+                Value::String(normalize_wrapped_text(&text)),
             );
+        }
+    }
+
+    // Word-synced lyrics imply a line-level fallback: keep one so players
+    // that cannot render word timing still have something to show.
+    if !normalized.contains_key("syncedLyrics") {
+        let line_sync = normalized
+            .get("wordSyncedLyrics")
+            .and_then(|value| value.as_str())
+            .map(|word_sync| split_word_synced_lrc(word_sync).1)
+            .map(|line_sync| normalize_wrapped_text(&line_sync))
+            .filter(|line_sync| !line_sync.trim().is_empty());
+        if let Some(line_sync) = line_sync {
+            normalized.insert("syncedLyrics".into(), Value::String(line_sync));
         }
     }
 
@@ -342,6 +386,45 @@ mod tests {
         let data = json!({ "syncedLyrics": [ { "time": 61.999, "text": "a" } ] });
         let normalized = normalize_lyrics_data_for_cache(&data);
         assert_eq!(normalized["syncedLyrics"], json!("[01:01.99] a"));
+    }
+
+    #[test]
+    fn enhanced_synced_lyrics_keep_word_sync_in_the_cache_json() {
+        let data = json!({
+            "syncedLyrics": "[00:01.00] <00:01.00> hello <00:01.40> world\n[00:02.00] bye"
+        });
+        let normalized = normalize_lyrics_data_for_cache(&data);
+        assert_eq!(
+            normalized["wordSyncedLyrics"],
+            json!("[00:01.00] <00:01.00> hello <00:01.40> world\n[00:02.00] bye")
+        );
+        assert_eq!(
+            normalized["syncedLyrics"],
+            json!("[00:01.00] hello world\n[00:02.00] bye")
+        );
+    }
+
+    #[test]
+    fn explicit_word_sync_wins_over_derived_tags() {
+        let data = json!({
+            "syncedLyrics": "[00:01.00] <00:01.00> a <00:01.50> b",
+            "wordSyncedLyrics": "[00:01.00] <00:01.00> a <00:02.00> b"
+        });
+        let normalized = normalize_lyrics_data_for_cache(&data);
+        assert_eq!(
+            normalized["wordSyncedLyrics"],
+            json!("[00:01.00] <00:01.00> a <00:02.00> b")
+        );
+        assert_eq!(normalized["syncedLyrics"], json!("[00:01.00] a b"));
+    }
+
+    #[test]
+    fn word_only_data_gets_a_line_level_fallback() {
+        let data = json!({
+            "wordSyncedLyrics": "[00:01.00] <00:01.00> hello <00:01.40> world"
+        });
+        let normalized = normalize_lyrics_data_for_cache(&data);
+        assert_eq!(normalized["syncedLyrics"], json!("[00:01.00] hello world"));
     }
 
     #[test]

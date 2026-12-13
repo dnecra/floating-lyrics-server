@@ -802,6 +802,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_enhanced_lrc_is_upgraded_to_word_sync_on_read() {
+        let dir = std::env::temp_dir().join(format!("lyrics-cache-test9-{}", now_ms()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let id = "abc123def";
+        let entry = serde_json::json!({
+            "timestamp": 1,
+            "provider": "lrclib",
+            "data": {
+                "syncedLyrics": "[00:01.00] <00:01.00> hello <00:01.40> world"
+            }
+        });
+        tokio::fs::write(dir.join(format!("{id}.json")), entry.to_string())
+            .await
+            .unwrap();
+        let cache = LyricsCache::new(&dir, 10, Arc::new(CacheNaming::new()));
+        let loaded = cache.load(id).await.unwrap();
+        assert_eq!(
+            loaded["data"]["wordSyncedLyrics"],
+            "[00:01.00] <00:01.00> hello <00:01.40> world"
+        );
+        assert_eq!(loaded["data"]["syncedLyrics"], "[00:01.00] hello world");
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
     async fn legacy_sidecar_names_are_still_read() {
         let dir = std::env::temp_dir().join(format!("lyrics-cache-test8-{}", now_ms()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
