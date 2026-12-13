@@ -19,7 +19,7 @@ use song_state::{Clock, SongState, SystemClock};
 use state::AppState;
 use static_files::LyricsPage;
 
-use lyrics_core::cache::{LyricsCache, RomanizationCache, TranslationCache};
+use lyrics_core::cache::{CacheNaming, LyricsCache, RomanizationCache, TranslationCache};
 use lyrics_core::js;
 use lyrics_core::lrc::normalize_line_breaks;
 use lyrics_core::lrclib::LrclibClient;
@@ -39,23 +39,22 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Arc::new(Config::from_env());
 
     // Caches ----------------------------------------------------------------
+    let cache_naming = Arc::new(CacheNaming::new());
     let lyrics_cache = Arc::new(LyricsCache::new(
         &config.lyrics_dir,
         config.lyrics_inmemory_max_entries,
+        Arc::clone(&cache_naming),
     ));
     lyrics_cache.init().await?;
-    lyrics_core::log::log_event(
-        "info",
-        "LYRICS-CACHE",
-        "Lazy cache mode enabled (entries load per song on demand)",
-    );
     let romanization_cache = Arc::new(RomanizationCache::new(
         &config.lyrics_dir,
         config.romanization_inmemory_max_entries,
+        Arc::clone(&cache_naming),
     ));
     let translation_cache = Arc::new(TranslationCache::new(
         &config.lyrics_dir,
         config.translation_inmemory_max_entries,
+        Arc::clone(&cache_naming),
     ));
 
     // Providers -------------------------------------------------------------
@@ -92,41 +91,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     let address = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    lyrics_core::log::log_event(
-        "success",
+    lyrics_core::log::log_block(
         "SERVER",
-        &format!("Lyrics server running on http://{}:{}/", config.host, config.port),
-    );
-    lyrics_core::log::log_event(
-        "info",
-        "SERVER",
-        &format!("SMTC source: {}", source_description(config.smtc_source.as_deref())),
-    );
-    lyrics_core::log::log_event(
-        "info",
-        "SERVER",
-        &format!("Public directory: {}", config.public_dir.display()),
-    );
-    lyrics_core::log::log_event(
-        "info",
-        "SERVER",
-        &format!("Lyrics directory: {}", config.lyrics_dir.display()),
-    );
-    lyrics_core::log::log_event(
-        "info",
-        "SERVER",
-        &format!(
-            "Image proxy: ttl={}ms max={}B entries={} memory={}B",
-            config.image.cache_ttl_ms,
-            config.image.max_size_bytes,
-            config.image.cache_max_entries,
-            config.image.cache_max_memory_bytes
-        ),
-    );
-    lyrics_core::log::log_event(
-        "info",
-        "SERVER",
-        &format!("Romanization: {}", lyrics_romanize::enabled_features().join(", ")),
+        "lyrics server ready",
+        &[
+            ("listening", format!("http://{}:{}/", config.host, config.port)),
+            ("smtc", source_description(config.smtc_source.as_deref())),
+            ("public", config.public_dir.display().to_string()),
+            ("lyrics", config.lyrics_dir.display().to_string()),
+            (
+                "image",
+                format!(
+                    "ttl={}ms max={}B entries={} memory={}B",
+                    config.image.cache_ttl_ms,
+                    config.image.max_size_bytes,
+                    config.image.cache_max_entries,
+                    config.image.cache_max_memory_bytes
+                ),
+            ),
+            (
+                "romanize",
+                lyrics_romanize::enabled_features().join(", "),
+            ),
+            ("cache", "lazy, per-song loading".to_string()),
+        ],
     );
 
     spawn_smtc_pump(Arc::clone(&state), config.smtc_source.clone());
@@ -276,8 +264,7 @@ impl SmtcActivity {
                 if is_paused { "Playback paused" } else { "Playback resumed" },
             );
         } else if heartbeat {
-            lyrics_core::log::log_event(
-                "info",
+            lyrics_core::log::log_debug(
                 "SMTC",
                 &format!(
                     "Status: \"{title}\" {} / {} ({})",

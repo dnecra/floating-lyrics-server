@@ -191,7 +191,11 @@ impl Config {
             "MAX_RECENT_LYRICS_CACHE_HITS",
         ] {
             if std::env::var(ignored).is_ok() {
-                eprintln!("[CONFIG] {ignored} is accepted but has no effect in the Rust server");
+                lyrics_core::log::log_event(
+                    "warn",
+                    "CONFIG",
+                    &format!("{ignored} is accepted but has no effect in the Rust server"),
+                );
             }
         }
         let smtc_source = std::env::var("SMTC_SOURCE").ok().filter(|v| !v.trim().is_empty());

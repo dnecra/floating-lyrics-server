@@ -41,6 +41,27 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .fallback_service(inner)
         .layer(axum::middleware::from_fn(cors_middleware))
+        .layer(axum::middleware::from_fn(request_log))
+}
+
+/// Debug-only request log (`LOG_LEVEL=debug`): method, path, status and time.
+async fn request_log(request: Request, next: Next) -> Response {
+    if !lyrics_core::log::debug_enabled("HTTP") {
+        return next.run(request).await;
+    }
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    lyrics_core::log::log_debug(
+        "HTTP",
+        &format!(
+            "{method} {path} -> {} ({} ms)",
+            response.status().as_u16(),
+            started.elapsed().as_millis()
+        ),
+    );
+    response
 }
 
 /// Hono-style CORS: wildcard origin on every response, 204 preflight with

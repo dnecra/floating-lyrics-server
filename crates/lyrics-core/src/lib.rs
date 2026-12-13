@@ -12,6 +12,7 @@ pub mod musixmatch;
 pub mod pipeline;
 pub mod romanization;
 pub mod text;
+pub mod track_match;
 pub mod translation;
 pub mod video_id;
 

@@ -2,6 +2,7 @@
 //! breaker, result cache and matching.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -11,10 +12,28 @@ use reqwest::header::HeaderMap;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use crate::text::jaro_winkler;
+use crate::track_match::{self, TrackQuery};
 
 pub const MUSIXMATCH_DEFAULT_COOKIE_NAME: &str = "x-mxm-user-id";
 pub const MUSIXMATCH_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/// How long to leave Musixmatch alone once it serves placeholder data.
+const BLOCKED_COOLDOWN_MS: i64 = 30 * 60 * 1000;
+
+/// Upper bound for one lookup: token, both attempts and retries.
+const TOTAL_BUDGET_MS: u64 = 10_000;
+
+/// Refused clients get a `200` with an all-zero token instead of an error.
+fn is_placeholder_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    let first = chars.next();
+    token.len() > 8 && chars.all(|c| Some(c) == first)
+}
+
+/// Filler text served to refused clients in place of real lyrics.
+fn is_decoy_lyrics(lyrics: &str) -> bool {
+    lyrics.to_lowercase().contains("wob gopini den")
+}
 
 fn read_number(value: Option<String>, fallback: f64, min: f64) -> f64 {
     match value {
@@ -143,6 +162,7 @@ pub struct MusixmatchClient {
     result_cache: Mutex<IndexMap<String, CachedResult>>,
     in_flight: tokio::sync::Mutex<HashMap<String, Arc<OnceCell<Option<Value>>>>>,
     circuit: Mutex<Circuit>,
+    blocked_until: AtomicI64,
 }
 
 impl MusixmatchClient {
@@ -160,6 +180,7 @@ impl MusixmatchClient {
             result_cache: Mutex::new(IndexMap::new()),
             in_flight: tokio::sync::Mutex::new(HashMap::new()),
             circuit: Mutex::new(Circuit::default()),
+            blocked_until: AtomicI64::new(0),
         }
     }
 
@@ -306,6 +327,19 @@ impl MusixmatchClient {
         self.circuit.lock().open_until > crate::cache::now_ms()
     }
 
+    fn block(&self, reason: &str) {
+        let until = crate::cache::now_ms() + BLOCKED_COOLDOWN_MS;
+        self.blocked_until.store(until, Ordering::Relaxed);
+        crate::log::log_once(
+            "MUSIXMATCH",
+            &format!("Access refused ({reason}); provider paused for 30 minutes"),
+        );
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.blocked_until.load(Ordering::Relaxed) > crate::cache::now_ms()
+    }
+
     async fn request_user_token(&self) -> String {
         for attempt in 0..self.options.max_attempts {
             let request = ApiRequest {
@@ -329,6 +363,10 @@ impl MusixmatchClient {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            if is_placeholder_token(&token) {
+                self.block("placeholder token");
+                return String::new();
+            }
             let valid = (200..300).contains(&status)
                 && (!body_status.is_finite() || body_status == 200.0)
                 && !token.is_empty();
@@ -391,7 +429,7 @@ impl MusixmatchClient {
         retry_on_auth: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Value>> + Send + 'a>> {
         Box::pin(async move {
-            if self.is_circuit_open() {
+            if self.is_circuit_open() || self.is_blocked() {
                 return None;
             }
             let token = self.get_user_token(false).await;
@@ -520,12 +558,14 @@ impl MusixmatchClient {
     }
 
     async fn fetch_uncached(&self, query: MusixmatchQuery) -> Option<Value> {
-        if self.is_circuit_open() {
+        if self.is_circuit_open() || self.is_blocked() {
             return None;
         }
+        let wanted = TrackQuery::new(&query.artist, &query.title, &query.album, query.duration);
+        let (artist, title) = wanted.primary();
         let base_params = vec![
-            ("q_track".to_string(), query.title.clone()),
-            ("q_artist".to_string(), query.artist.clone()),
+            ("q_track".to_string(), title.to_string()),
+            ("q_artist".to_string(), artist.to_string()),
         ];
         let mut attempts: Vec<Vec<(String, String)>> = Vec::new();
         if !query.album.is_empty() || query.duration > 0.0 {
@@ -540,6 +580,8 @@ impl MusixmatchClient {
         }
         attempts.push(base_params);
 
+        // Plain text is kept while the next attempt looks for synced lyrics.
+        let mut plain_only: Option<Value> = None;
         for params in attempts {
             let Some(payload) = self.fetch_macro_subtitles(params).await else {
                 continue;
@@ -554,41 +596,60 @@ impl MusixmatchClient {
                 .pointer("/matcher.track.get/message/body/track")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if !self.is_usable_track(&track, &query) {
-                continue;
-            }
             let subtitle_body = macro_calls
                 .pointer("/track.subtitles.get/message/body/subtitle_list/0/subtitle/subtitle_body")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let plain_lyrics = sanitize_plain_lyrics(
-                macro_calls
-                    .pointer("/track.lyrics.get/message/body/lyrics/lyrics_body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-            );
-            if subtitle_body.is_empty() && plain_lyrics.is_empty() {
+                .unwrap_or("");
+            let lyrics_body = macro_calls
+                .pointer("/track.lyrics.get/message/body/lyrics/lyrics_body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if is_decoy_lyrics(subtitle_body) || is_decoy_lyrics(lyrics_body) {
+                self.block("decoy lyrics");
+                return None;
+            }
+            if !self.is_usable_track(&track, &wanted) {
                 continue;
             }
-            let track_name = track.get("track_name").and_then(|v| v.as_str()).unwrap_or(&query.title);
-            let artist_name = track.get("artist_name").and_then(|v| v.as_str()).unwrap_or(&query.artist);
-            return Some(serde_json::json!({
+            let delta = wanted.duration_delta(Self::track_length(&track));
+            let synced = if delta.map_or(true, |d| d <= track_match::SYNC_TOLERANCE_SECS)
+                && track_match::has_timestamps(subtitle_body)
+            {
+                subtitle_body
+            } else {
+                ""
+            };
+            let plain_lyrics = sanitize_plain_lyrics(lyrics_body);
+            if synced.is_empty() && plain_lyrics.is_empty() {
+                continue;
+            }
+            let track_name = track.get("track_name").and_then(|v| v.as_str()).unwrap_or(title);
+            let artist_name = track.get("artist_name").and_then(|v| v.as_str()).unwrap_or(artist);
+            let found = serde_json::json!({
                 "provider": "musixmatch",
-                "syncedLyrics": subtitle_body,
+                "syncedLyrics": synced,
                 "plainLyrics": plain_lyrics,
                 "matchedCandidate": format!("{track_name} - {artist_name}"),
-            }));
+            });
+            if !synced.is_empty() {
+                return Some(found);
+            }
+            plain_only.get_or_insert(found);
         }
-        crate::log::log_once(
-            "MUSIXMATCH",
-            &format!("No usable match for \"{}\" by \"{}\"", query.title, query.artist),
-        );
-        None
+        if plain_only.is_none() {
+            crate::log::log_once(
+                "MUSIXMATCH",
+                &format!("No usable match for \"{title}\" by \"{artist}\""),
+            );
+        }
+        plain_only
     }
 
     /// `fetchMusixmatchLyrics(query)`.
     pub async fn fetch_lyrics(&self, query: MusixmatchQuery) -> Option<Value> {
+        if self.is_blocked() {
+            return None;
+        }
         let key = Self::build_query_key(&query);
         if let Some(cached) = self.read_result_cache(&key) {
             return cached;
@@ -602,7 +663,14 @@ impl MusixmatchClient {
         };
         let value = cell
             .get_or_init(|| async {
-                let result = self.fetch_uncached(query.clone()).await;
+                let budget = std::time::Duration::from_millis(TOTAL_BUDGET_MS);
+                let result = tokio::time::timeout(budget, self.fetch_uncached(query.clone()))
+                    .await
+                    .unwrap_or_else(|_| {
+                        // Counts towards the breaker, or a hanging host never trips it.
+                        self.record_failure("time budget exceeded");
+                        None
+                    });
                 self.write_result_cache(key.clone(), result.clone());
                 result
             })
@@ -612,41 +680,36 @@ impl MusixmatchClient {
         value
     }
 
-    fn is_usable_track(&self, track: &Value, query: &MusixmatchQuery) -> bool {
-        if track.get("track_id").map(crate::js::js_number).unwrap_or(0.0) == 115264642.0 {
-            return false;
-        }
-        let restricted = track.get("restricted").map(crate::js::js_number).unwrap_or(0.0) == 1.0
-            || track.get("restricted").and_then(|v| v.as_bool()).unwrap_or(false);
-        if restricted {
-            return false;
-        }
-        let instrumental = track.get("instrumental").map(crate::js::js_number).unwrap_or(0.0) == 1.0
-            || track.get("instrumental").and_then(|v| v.as_bool()).unwrap_or(false);
-        if instrumental {
-            return false;
-        }
-        let artist_name = track.get("artist_name").and_then(|v| v.as_str()).unwrap_or("");
-        if !is_artist_match(&query.artist, artist_name) {
-            return false;
-        }
-        let track_name = track.get("track_name").and_then(|v| v.as_str()).unwrap_or("");
-        if !is_title_match(&query.title, track_name) {
-            return false;
-        }
-        let track_length = track
+    fn track_length(track: &Value) -> f64 {
+        track
             .get("track_length")
             .or_else(|| track.get("commontrack_track_length"))
             .map(crate::js::js_number)
-            .unwrap_or(0.0);
-        self.is_duration_match(query.duration, track_length)
+            .unwrap_or(0.0)
     }
 
-    fn is_duration_match(&self, requested: f64, candidate: f64) -> bool {
-        if requested <= 0.0 || candidate <= 0.0 {
-            return true;
+    fn is_usable_track(&self, track: &Value, wanted: &TrackQuery) -> bool {
+        if track.get("track_id").map(crate::js::js_number).unwrap_or(0.0) == 115264642.0 {
+            return false;
         }
-        (requested - candidate).abs() <= self.options.duration_tolerance_seconds
+        let flag = |key: &str| track.get(key).map(crate::js::js_truthy).unwrap_or(false);
+        if flag("restricted") || flag("instrumental") {
+            return false;
+        }
+        let text = |key: &str| track.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        // Same title and artist rules as LRCLIB; duration is checked below.
+        let candidate = serde_json::json!({
+            "trackName": text("track_name"),
+            "artistName": text("artist_name"),
+            "duration": Self::track_length(track),
+            "plainLyrics": "-",
+        });
+        if track_match::score(wanted, &candidate).is_none() {
+            return false;
+        }
+        wanted
+            .duration_delta(Self::track_length(track))
+            .map_or(true, |d| d <= self.options.duration_tolerance_seconds)
     }
 }
 
@@ -663,46 +726,9 @@ fn max_age_zero() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"max-age\s*=\s*0(?:\D|$)").expect("valid max-age regex"))
 }
 
-fn paren_regex() -> &'static Regex {
-    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s*\([^)]*\)").expect("valid paren regex"))
-}
-
-fn bracket_regex() -> &'static Regex {
-    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s*\[[^\]]*\]").expect("valid bracket regex"))
-}
-
-fn feat_regex() -> &'static Regex {
-    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\s+(?:feat|ft|featuring)\.?\s+.*$").expect("valid feat regex"))
-}
-
-fn qualifier_regex() -> &'static Regex {
-    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\s*[-\u{2013}\u{2014}]\s*(?:remaster(ed)?|version|live|edit|mix)\b.*$")
-            .expect("valid qualifier regex")
-    })
-}
-
-fn non_alnum_regex() -> &'static Regex {
-    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").expect("valid non-alnum regex"))
-}
-
 /// `normalizeText(value)`.
 pub fn normalize_text(value: &str) -> String {
-    let lowered = value
-        .to_lowercase()
-        .replace(['\u{2018}', '\u{2019}'], "'")
-        .replace(['\u{201C}', '\u{201D}'], "\"");
-    let without_parens = paren_regex().replace_all(&lowered, " ");
-    let without_brackets = bracket_regex().replace_all(&without_parens, " ");
-    let without_feat = feat_regex().replace(&without_brackets, " ");
-    let without_qualifier = qualifier_regex().replace(&without_feat, " ");
-    let alnum = non_alnum_regex().replace_all(&without_qualifier, " ");
-    alnum.split_whitespace().collect::<Vec<_>>().join(" ")
+    track_match::normalize(&track_match::bare_title(value))
 }
 
 /// `sanitizePlainLyrics(lyrics)`.
@@ -734,48 +760,22 @@ fn collapse_blank_lines(text: &str) -> String {
     out
 }
 
+fn names_match(artist: (&str, &str), title: (&str, &str)) -> bool {
+    let wanted = TrackQuery::new(artist.0, title.0, "", 0.0);
+    let candidate = serde_json::json!({
+        "trackName": title.1, "artistName": artist.1, "plainLyrics": "-",
+    });
+    track_match::score(&wanted, &candidate).is_some()
+}
+
 /// `isArtistMatch(requestArtist, candidateArtist)`.
 pub fn is_artist_match(request: &str, candidate: &str) -> bool {
-    let request_normalized = normalize_text(request);
-    let candidate_normalized = normalize_text(candidate);
-    if request_normalized.is_empty() || candidate_normalized.is_empty() {
-        return false;
-    }
-    if request_normalized == candidate_normalized {
-        return true;
-    }
-    if candidate_normalized.contains(&request_normalized)
-        || request_normalized.contains(&candidate_normalized)
-    {
-        return true;
-    }
-    let request_tokens: Vec<&str> = request_normalized.split_whitespace().collect();
-    let candidate_tokens: Vec<&str> = candidate_normalized.split_whitespace().collect();
-    if request_tokens
-        .iter()
-        .any(|token| candidate_tokens.contains(token))
-    {
-        return true;
-    }
-    jaro_winkler(&request_normalized, &candidate_normalized) >= 0.82
+    !request.trim().is_empty() && names_match((request, candidate), ("x", "x"))
 }
 
 /// `isTitleMatch(requestTitle, candidateTitle)`.
 pub fn is_title_match(request: &str, candidate: &str) -> bool {
-    let request_normalized = normalize_text(request);
-    let candidate_normalized = normalize_text(candidate);
-    if request_normalized.is_empty() || candidate_normalized.is_empty() {
-        return false;
-    }
-    if request_normalized == candidate_normalized {
-        return true;
-    }
-    if candidate_normalized.contains(&request_normalized)
-        || request_normalized.contains(&candidate_normalized)
-    {
-        return true;
-    }
-    jaro_winkler(&request_normalized, &candidate_normalized) >= 0.88
+    names_match(("x", "x"), (request, candidate))
 }
 
 #[cfg(test)]
@@ -875,9 +875,9 @@ mod tests {
     }
 
     #[test]
-    fn cjk_titles_normalize_to_empty() {
-        assert_eq!(normalize_text("夜に駆ける"), "");
-        assert!(!is_artist_match("夜に駆ける", "夜に駆ける"));
+    fn cjk_titles_survive_normalization() {
+        assert_eq!(normalize_text("夜に駆ける"), "夜に駆ける");
+        assert!(is_artist_match("夜に駆ける", "夜に駆ける"));
         // Pure-ASCII artists still match.
         assert!(is_artist_match("YOASOBI", "YOASOBI"));
     }

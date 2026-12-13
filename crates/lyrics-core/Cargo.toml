@@ -20,3 +20,4 @@ tokio.workspace = true
 thiserror = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "json"] }
 urlencoding = "2"
+unicode-normalization = "0.1"

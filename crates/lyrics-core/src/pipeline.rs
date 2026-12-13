@@ -1010,6 +1010,7 @@ pub fn split_artists(artist: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::CacheNaming;
     use crate::cache::{LyricsCache, RomanizationCache, TranslationCache};
     use crate::translation::TranslateClient;
     use serde_json::json;
@@ -1109,9 +1110,9 @@ mod tests {
                 ..Default::default()
             }),
             TranslateClient::new(format!("{mock}/translate_a")),
-            Arc::new(LyricsCache::new(&dir, 300)),
-            Arc::new(RomanizationCache::new(&dir, 300)),
-            Arc::new(TranslationCache::new(&dir, 300)),
+            Arc::new(LyricsCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
+            Arc::new(TranslationCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
         );
 
         let messages = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
@@ -1162,7 +1163,8 @@ mod tests {
     #[tokio::test]
     async fn plain_only_cache_is_used_as_fallback() {
         let dir = std::env::temp_dir().join(format!("lyrics-pipeline-test2-{}", crate::cache::now_ms()));
-        let cache = LyricsCache::new(&dir, 300);
+        let naming = Arc::new(CacheNaming::new());
+        let cache = LyricsCache::new(&dir, 300, Arc::clone(&naming));
         cache.init().await.unwrap();
         let entry = crate::cache::lyrics_cache_entry(
             "vid2",
@@ -1185,8 +1187,8 @@ mod tests {
             }),
             TranslateClient::new(format!("{mock}/translate_a")),
             Arc::new(cache),
-            Arc::new(RomanizationCache::new(&dir, 300)),
-            Arc::new(TranslationCache::new(&dir, 300)),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
         );
         let result = pipeline
             .fetch_lyrics("vid2", "Artist", "Song", "", 0.0, None, &FetchOptions::default())
