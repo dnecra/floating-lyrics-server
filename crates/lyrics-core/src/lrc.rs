@@ -36,10 +36,30 @@ fn word_tag_regex() -> &'static Regex {
 /// word-synced source when present plus a line-level fallback with the word
 /// tags stripped.
 pub fn split_word_synced_lrc(text: &str) -> (Option<String>, String) {
-    if !word_tag_regex().is_match(text) {
+    let regex = word_tag_regex();
+    if !regex.is_match(text) {
         return (None, text.to_string());
     }
-    let line_level = word_tag_regex().replace_all(text, "").to_string();
+    // Tags leave whitespace on both sides of each boundary; keep one separator
+    // so the line-level fallback reads like normal text.
+    fn push(out: &mut String, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let boundary = out
+            .chars()
+            .last()
+            .map(|c| c.is_whitespace())
+            .unwrap_or(true);
+        out.push_str(if boundary { chunk.trim_start() } else { chunk });
+    }
+    let mut line_level = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for tag in regex.find_iter(text) {
+        push(&mut line_level, &text[cursor..tag.start()]);
+        cursor = tag.end();
+    }
+    push(&mut line_level, &text[cursor..]);
     (Some(text.to_string()), line_level)
 }
 
@@ -301,7 +321,7 @@ mod tests {
         let enhanced = "[00:01.00] <00:01.00> hello <00:01.40> world\n[00:02.00] bye";
         let (word, line) = split_word_synced_lrc(enhanced);
         assert_eq!(word.as_deref(), Some(enhanced));
-        assert_eq!(line, "[00:01.00]  hello  world\n[00:02.00] bye");
+        assert_eq!(line, "[00:01.00] hello world\n[00:02.00] bye");
 
         let plain = "[00:01.00] hello";
         let (word, line) = split_word_synced_lrc(plain);

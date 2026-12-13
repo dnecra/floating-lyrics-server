@@ -23,11 +23,9 @@ use crate::lrc::{
 };
 use crate::matching::{
     build_lyrics_candidate_key, build_lyrics_data_from_candidate, filter_lyrics_results,
-    format_lyrics_provider, get_lyrics_provider, has_any_lyrics, has_synced_lyrics,
-    is_lyrics_candidate_usable, normalize_title_for_lyrics_fallback, select_best_match,
-    with_lyrics_provider,
+    get_lyrics_provider, has_synced_lyrics, is_lyrics_candidate_usable,
+    normalize_title_for_lyrics_fallback, select_best_match, with_lyrics_provider,
 };
-use crate::musixmatch::{MusixmatchClient, MusixmatchQuery};
 use crate::romanization::{
     attach_romanization_payload, build_romanized_lyrics_data, is_romanizable_lyrics_data,
     Romanizer,
@@ -166,7 +164,6 @@ impl SingleFlight {
 pub struct Pipeline {
     pub romanizer: Arc<dyn Romanizer>,
     pub lrclib: LrclibClient,
-    pub musixmatch: MusixmatchClient,
     pub translate: TranslateClient,
     pub lyrics_cache: Arc<LyricsCache>,
     pub romanization_cache: Arc<RomanizationCache>,
@@ -180,7 +177,6 @@ impl Pipeline {
     pub fn new(
         romanizer: Arc<dyn Romanizer>,
         lrclib: LrclibClient,
-        musixmatch: MusixmatchClient,
         translate: TranslateClient,
         lyrics_cache: Arc<LyricsCache>,
         romanization_cache: Arc<RomanizationCache>,
@@ -189,7 +185,6 @@ impl Pipeline {
         Self {
             romanizer,
             lrclib,
-            musixmatch,
             translate,
             lyrics_cache,
             romanization_cache,
@@ -503,20 +498,9 @@ impl Pipeline {
         if cached.is_none() {
             cached = self.lyrics_cache.load(video_id).await;
         }
-        let mut cached_fallback: Option<Arc<Value>> = None;
         if let Some(entry) = cached {
             let data = entry.get("data").cloned().unwrap_or(Value::Null);
-            let has_synced_in_cache = has_synced_lyrics(&data);
-            if !has_synced_in_cache
-                && data.get("plainLyrics").map(js::js_truthy).unwrap_or(false)
-            {
-                cached_fallback = Some(entry);
-                crate::log::log_event(
-                    "info",
-                    "LYRICS",
-                    &format!("Plain-only cache for videoId: {video_id}, attempting fresh fetch"),
-                );
-            } else {
+            if has_synced_lyrics(&data) {
                 let cached_provider = get_lyrics_provider(&[
                     Some(&entry.get("provider").cloned().unwrap_or(Value::Null)),
                     Some(&data),
@@ -525,8 +509,7 @@ impl Pipeline {
                     "info",
                     "LYRICS",
                     &format!(
-                        "Using {} lyrics from cache for videoId: {video_id}",
-                        format_lyrics_provider(&cached_provider)
+                        "Using {cached_provider} lyrics from cache for videoId: {video_id}"
                     ),
                 );
                 let mut response_data = self.attach_romanization(video_id, &data).await;
@@ -540,6 +523,13 @@ impl Pipeline {
                     provider: cached_provider,
                     ..Default::default()
                 };
+            }
+            if data.get("plainLyrics").map(js::js_truthy).unwrap_or(false) {
+                crate::log::log_event(
+                    "info",
+                    "LYRICS",
+                    &format!("Plain-only cache for videoId: {video_id}, attempting fresh fetch"),
+                );
             }
         }
 
@@ -577,37 +567,10 @@ impl Pipeline {
                 data: Some(data),
                 ..Default::default()
             },
-            None => match cached_fallback {
-                Some(fallback) => {
-                    let fallback_provider = get_lyrics_provider(&[
-                        Some(&fallback.get("provider").cloned().unwrap_or(Value::Null)),
-                        fallback.get("data"),
-                    ]);
-                    crate::log::log_once(
-                        "LYRICS",
-                        &format!(
-                            "Returning plain-only cached lyrics for videoId: {video_id} after failed refresh"
-                        ),
-                    );
-                    let data = fallback.get("data").cloned().unwrap_or(Value::Null);
-                    let mut response_data = self.attach_romanization(video_id, &data).await;
-                    response_data = self
-                        .attach_translation_for_delivery(video_id, &response_data, options)
-                        .await;
-                    FetchLyricsResult {
-                        success: true,
-                        data: Some(response_data),
-                        cached: true,
-                        fallback: true,
-                        provider: fallback_provider,
-                        ..Default::default()
-                    }
-                }
-                None => FetchLyricsResult {
-                    success: false,
-                    error: Some("No lyrics found".into()),
-                    ..Default::default()
-                },
+            None => FetchLyricsResult {
+                success: false,
+                error: Some("No lyrics found".into()),
+                ..Default::default()
             },
         }
     }
@@ -659,11 +622,10 @@ impl Pipeline {
             }
         );
 
-        let best_search_match = album_match.or(no_album_match).or(cleaned_match.clone());
-        let mut data: Option<Value> = None;
         let mut matched_candidate: Option<String> = None;
-        let mut provider = "lrclib".to_string();
-        if let Some((best_match, matched)) = best_search_match {
+        let provider = "lrclib";
+        let mut data = None;
+        if let Some((best_match, matched)) = album_match.or(no_album_match).or(cleaned_match.clone()) {
             if cleaned_match.is_some() && matched.contains("cleaned-title") {
                 crate::log::log_once(
                     "LYRICS",
@@ -677,91 +639,31 @@ impl Pipeline {
             if let Some(plain) = best_match.get("plainLyrics") {
                 source.insert("plainLyrics".into(), plain.clone());
             }
-            data = Some(normalize_lyrics_data_for_cache(&Value::Object(source)));
-            matched_candidate = Some(matched);
-        }
-
-        let lrclib_data = data.as_ref().map(|d| with_lyrics_provider(d, "lrclib"));
-        if !lrclib_data.as_ref().map(has_synced_lyrics).unwrap_or(false) {
-            let fallback_reason = if lrclib_data.is_some() {
-                "LRCLib returned plain lyrics only"
-            } else {
-                "LRCLib returned no lyrics"
-            };
-            crate::log::log_event(
-                "info",
-                "LYRICS",
-                &format!(
-                    "Trying Musixmatch fallback for: {title} by {artist} ({fallback_reason})"
-                ),
-            );
-            let musixmatch_data = self
-                .musixmatch
-                .fetch_lyrics(MusixmatchQuery {
-                    artist: artist.to_string(),
-                    title: title.to_string(),
-                    album: album.to_string(),
-                    duration,
-                })
-                .await;
-            if musixmatch_data
-                .as_ref()
-                .map(has_any_lyrics)
-                .unwrap_or(false)
-            {
-                let mm = musixmatch_data.unwrap();
-                provider = "musixmatch".into();
-                if let Some(matched) = mm.get("matchedCandidate").and_then(|v| v.as_str()) {
-                    matched_candidate = Some(matched.to_string());
-                }
-                let word_synced = mm
-                    .get("wordSyncedLyrics")
-                    .map(js::js_truthy)
-                    .unwrap_or(false);
-                data = Some(with_lyrics_provider(&mm, &provider));
+            let lrclib_data = normalize_lyrics_data_for_cache(&Value::Object(source));
+            if has_synced_lyrics(&lrclib_data) {
+                matched_candidate = Some(matched);
                 crate::log::log_event(
                     "info",
                     "LYRICS",
-                    &format!(
-                        "Using Musixmatch{} lyrics for: {title} by {artist}",
-                        if word_synced { " word-synced" } else { "" }
-                    ),
+                    &format!("Using LRCLib lyrics for: {title} by {artist}"),
                 );
-            } else if let Some(lrclib) = lrclib_data {
-                provider = "lrclib".into();
-                data = Some(lrclib);
-                crate::log::log_event(
-                    "info",
-                    "LYRICS",
-                    &format!(
-                        "Musixmatch fallback unavailable for: {title} by {artist}; keeping LRCLib lyrics"
-                    ),
-                );
-            } else {
-                data = None;
+                data = Some(with_lyrics_provider(&lrclib_data, provider));
             }
-        } else {
-            provider = "lrclib".into();
-            data = lrclib_data;
-            crate::log::log_event(
-                "info",
-                "LYRICS",
-                &format!("Using LRCLib lyrics for: {title} by {artist}"),
-            );
         }
 
         let data = data?;
-        if !has_any_lyrics(&data) {
+        // Plain (unsynced) lyrics are never served.
+        if !has_synced_lyrics(&data) {
             crate::log::log_once(
                 "LYRICS",
-                &format!("No lyrics found for: {title} by {artist}"),
+                &format!("No synced lyrics found for: {title} by {artist}"),
             );
             return None;
         }
         let entry = Arc::new(lyrics_cache_entry(
             video_id,
             &data,
-            &provider,
+            provider,
             matched_candidate.as_deref(),
         ));
         if let Err(error) = self
@@ -841,12 +743,6 @@ impl Pipeline {
             }
         }
 
-        let musixmatch_future = self.musixmatch.fetch_lyrics(MusixmatchQuery {
-            artist: artist.to_string(),
-            title: title.to_string(),
-            album: album.to_string(),
-            duration,
-        });
         let search_futures = search_tasks.iter().map(|(candidate, search_title, search_album, suffix)| {
             async move {
                 let results = self
@@ -863,8 +759,7 @@ impl Pipeline {
                     .collect::<Vec<_>>()
             }
         });
-        let (search_results, musixmatch_candidate) =
-            futures::join!(join_all(search_futures), musixmatch_future);
+        let search_results = join_all(search_futures).await;
 
         let mut candidate_map: Vec<(String, Value, String)> = Vec::new();
         let mut push_candidate = |item: Value, matched: String| {
@@ -888,33 +783,6 @@ impl Pipeline {
         };
         for task_results in search_results {
             for (item, matched) in task_results {
-                push_candidate(item, matched);
-            }
-        }
-        if let Some(musixmatch) = musixmatch_candidate {
-            let has_synced = musixmatch
-                .get("syncedLyrics")
-                .map(js::js_truthy)
-                .unwrap_or(false);
-            let has_word_synced = musixmatch
-                .get("wordSyncedLyrics")
-                .map(js::js_truthy)
-                .unwrap_or(false);
-            if has_synced || has_word_synced {
-                let item = json!({
-                    "provider": "musixmatch",
-                    "artistName": artist,
-                    "trackName": title,
-                    "duration": duration,
-                    "syncedLyrics": musixmatch.get("syncedLyrics").cloned().unwrap_or(Value::Null),
-                    "wordSyncedLyrics": musixmatch.get("wordSyncedLyrics").cloned().unwrap_or(Value::Null),
-                    "plainLyrics": musixmatch.get("plainLyrics").cloned().unwrap_or(Value::String(String::new())),
-                });
-                let matched = musixmatch
-                    .get("matchedCandidate")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("musixmatch")
-                    .to_string();
                 push_candidate(item, matched);
             }
         }
@@ -1126,10 +994,6 @@ mod tests {
         let pipeline = Pipeline::new(
             Arc::new(DetectEs),
             LrclibClient::new(mock.clone()),
-            MusixmatchClient::new(crate::musixmatch::MusixmatchOptions {
-                base_url: format!("{mock}/mxm/"),
-                ..Default::default()
-            }),
             TranslateClient::new(format!("{mock}/translate_a")),
             Arc::new(LyricsCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
             Arc::new(RomanizationCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
@@ -1182,7 +1046,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_only_cache_is_used_as_fallback() {
+    async fn plain_only_cache_is_not_served() {
         let dir = std::env::temp_dir().join(format!("lyrics-pipeline-test2-{}", crate::cache::now_ms()));
         let naming = Arc::new(CacheNaming::new());
         let cache = LyricsCache::new(&dir, 300, Arc::clone(&naming));
@@ -1202,10 +1066,6 @@ mod tests {
         let pipeline = Pipeline::new(
             Arc::new(DetectEs),
             LrclibClient::new(mock.clone()),
-            MusixmatchClient::new(crate::musixmatch::MusixmatchOptions {
-                base_url: format!("{mock}/mxm/"),
-                ..Default::default()
-            }),
             TranslateClient::new(format!("{mock}/translate_a")),
             Arc::new(cache),
             Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
@@ -1214,10 +1074,52 @@ mod tests {
         let result = pipeline
             .fetch_lyrics("vid2", "Artist", "Song", "", 0.0, None, &FetchOptions::default())
             .await;
-        assert!(result.success);
-        assert!(result.cached);
-        assert!(result.fallback);
-        assert_eq!(result.data.unwrap()["plainLyrics"], json!("only plain"));
+        // Plain lyrics are blocked, cached or not.
+        assert!(!result.success);
+        assert!(result.data.is_none());
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    async fn fetch_with_mock(
+        label: &str,
+        routes: Vec<(&'static str, String)>,
+    ) -> FetchLyricsResult {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrics-pipeline-{label}-{}",
+            crate::cache::now_ms()
+        ));
+        let mock = spawn_mock(routes).await;
+        let naming = Arc::new(CacheNaming::new());
+        let pipeline = Pipeline::new(
+            Arc::new(DetectEs),
+            LrclibClient::new(mock.clone()),
+            TranslateClient::new(format!("{mock}/translate_a")),
+            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
+        );
+        let result = pipeline
+            .fetch_lyrics("prio", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
+            .await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        result
+    }
+
+    fn lrclib_route(body: Value) -> (&'static str, String) {
+        ("/api/search", body.to_string())
+    }
+
+    #[tokio::test]
+    async fn plain_only_lyrics_are_blocked() {
+        let result = fetch_with_mock(
+            "plain-blocked",
+            vec![lrclib_route(json!([{
+                "trackName": "Song", "artistName": "Artist", "duration": 200,
+                "plainLyrics": "just plain"
+            }]))],
+        )
+        .await;
+        assert!(!result.success);
+        assert!(result.data.is_none());
     }
 }

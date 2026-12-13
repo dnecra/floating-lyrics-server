@@ -8,7 +8,6 @@ pub mod log;
 pub mod lrc;
 pub mod lrclib;
 pub mod matching;
-pub mod musixmatch;
 pub mod pipeline;
 pub mod romanization;
 pub mod text;

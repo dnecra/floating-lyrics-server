@@ -242,14 +242,6 @@ pub fn get_lyrics_provider(values: &[Option<&Value>]) -> String {
     "lrclib".to_string()
 }
 
-pub fn format_lyrics_provider(provider: &str) -> &'static str {
-    if get_lyrics_provider(&[Some(&Value::String(provider.to_string()))]) == "musixmatch" {
-        "Musixmatch"
-    } else {
-        "LRCLib"
-    }
-}
-
 /// `withLyricsProvider(data, provider)`.
 pub fn with_lyrics_provider(data: &Value, provider: &str) -> Value {
     if !data.is_object() {

@@ -45,10 +45,11 @@ cargo run -p lyric-server
 ```
 
 Environment variables keep the Node names and defaults: `PORT`, `HOST`,
-`PUBLIC_DIR`, `LYRICS_DIR`, `IMAGE_*`, `MUSIXMATCH_*`,
-`TRANSLATION_INMEMORY_MAX_ENTRIES`, `ROMANIZATION_INMEMORY_MAX_ENTRIES`.
-Test-only overrides: `LRCLIB_BASE_URL`, `MUSIXMATCH_BASE_URL`,
-`TRANSLATE_BASE_URL`, `SMTC_SOURCE` (`replay:<file.ndjson>`, `mock`, `stub`).
+`PUBLIC_DIR`, `LYRICS_DIR`, `IMAGE_*`,
+`TRANSLATION_INMEMORY_MAX_ENTRIES`, `ROMANIZATION_INMEMORY_MAX_ENTRIES`,
+`LYRICS_INMEMORY_MAX_ENTRIES`.
+Test-only overrides: `LRCLIB_BASE_URL`, `TRANSLATE_BASE_URL`, `SMTC_SOURCE`
+(`replay:<file.ndjson>`, `mock`, `stub`).
 
 `SMTC_HELPER_PATH`, the romanization unload/GC variables, `SMTC_MIN_ARTWORK_PX`,
 `LYRICS_CACHE_HIT_TTL` and `MAX_RECENT_LYRICS_CACHE_HITS` are accepted and
@@ -72,7 +73,7 @@ ignored (the helper process and JS module unloading no longer exist).
 
 Implemented and unit-tested: song-state machine, HTTP/WS server, static file
 serving (ETag/304/compression), image proxy cache, LRC/text/matching helpers,
-LRCLIB + Musixmatch clients (with end-to-end mock tests), translation batching,
+the LRCLIB client (with end-to-end mock tests), translation batching,
 disk caches, and the lyrics pipeline. A Node-vs-Rust differential oracle
 (`tools/parity/oracle.js`, 3000 generated cases) passes for the pure matching,
 LRC, cache-normalisation and number-parsing functions.
