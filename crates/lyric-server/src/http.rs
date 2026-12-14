@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::image_proxy::is_private_host;
 use crate::state::AppState;
-use crate::static_files::{not_found, serve_static};
+use crate::static_files::{embedded_client_available, not_found, serve_embedded, serve_static};
 use crate::ws::ws_handler;
 use lyrics_core::js::{js_number_to_json, js_parse_float, js_parse_int};
 use lyrics_core::pipeline::FetchOptions;
@@ -364,11 +364,11 @@ async fn lyrics_page(
     // The Svelte client can be deployed under /lyrics/: prefer it over the
     // legacy lyrics.html page when present.
     let client_index = state.config.public_dir.join("lyrics").join("index.html");
-    if tokio::fs::metadata(&client_index)
+    let on_disk = tokio::fs::metadata(&client_index)
         .await
         .map(|metadata| metadata.is_file())
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    if on_disk || embedded_client_available() {
         // The built client uses relative asset URLs, so it must be loaded from
         // /lyrics/ (trailing slash) or ./_app/... would resolve against /.
         let location = match uri.query() {
@@ -411,7 +411,13 @@ async fn fallback(
     if uri.path().starts_with("/api") {
         return not_found();
     }
-    serve_static(&state.config.public_dir, &method, &uri, &headers).await
+    // A client folder on disk (PUBLIC_DIR) wins; otherwise use the copy
+    // embedded in the executable.
+    let response = serve_static(&state.config.public_dir, &method, &uri, &headers).await;
+    if response.status() == StatusCode::NOT_FOUND && uri.path().starts_with("/lyrics/") {
+        return serve_embedded(&method, &uri, &headers);
+    }
+    response
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Builds the Svelte client as part of `cargo build` and copies the result to
-//! `<target>/<profile>/lyric-client/`, where `config::default_public_dir`
-//! looks for it (next to the executable). The server then serves it at
-//! http://localhost:1312/lyrics/.
+//! `$OUT_DIR/lyric-client/`, which `static_files.rs` embeds into the server
+//! executable (rust-embed). The release exe is therefore a single file that
+//! serves the client at http://localhost:1312/lyrics/.
 //!
 //! Environment:
 //!   LYRIC_CLIENT_DIR     path to the Svelte project
@@ -15,6 +15,15 @@ use std::{env, fs, io};
 fn main() {
     println!("cargo:rerun-if-env-changed=LYRIC_CLIENT_DIR");
     println!("cargo:rerun-if-env-changed=SKIP_CLIENT_BUILD");
+
+    // rust-embed needs this folder to exist even when the client isn't built.
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let dest = out_dir.join("lyric-client");
+    if dest.exists() {
+        fs::remove_dir_all(&dest)
+            .unwrap_or_else(|e| panic!("cannot clear {}: {e}", dest.display()));
+    }
+    fs::create_dir_all(&dest).unwrap();
 
     if env::var("SKIP_CLIENT_BUILD").map(|v| v == "1").unwrap_or(false) {
         println!("cargo:warning=SKIP_CLIENT_BUILD=1: not building the Svelte client");
@@ -55,17 +64,8 @@ fn main() {
         );
     }
 
-    // OUT_DIR = target/<profile>/build/lyric-server-<hash>/out -> target/<profile>
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let profile_dir = out_dir.ancestors().nth(3).expect("unexpected OUT_DIR layout");
-    let dest = profile_dir.join("lyric-client");
-
-    if dest.exists() {
-        fs::remove_dir_all(&dest)
-            .unwrap_or_else(|e| panic!("cannot clear {} (is the server still running?): {e}", dest.display()));
-    }
+    // Embedded layout mirrors the URL space: lyric-client/lyrics/...
     copy_dir(&built, &dest).unwrap_or_else(|e| panic!("copying client build failed: {e}"));
-    println!("cargo:warning=Svelte client copied to {}", dest.display());
 }
 
 fn find_client_dir(workspace_root: &Path) -> Option<PathBuf> {

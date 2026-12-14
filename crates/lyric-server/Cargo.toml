@@ -30,6 +30,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "stream"] }
 brotli = "8"
 flate2 = "1"
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    branches: [ "master" ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (example: v2.1.0). Leave empty to use the Cargo.toml version when it is newer, otherwise increment the latest patch tag.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+
+    - name: Determine release tag
+      id: version
+      shell: powershell
+      run: |
+        $manualTag = "${{ github.event.inputs.tag }}".Trim()
+
+        if ($manualTag) {
+          if ($manualTag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Tag must look like v1.4.0"
+          }
+
+          $tag = $manualTag
+        } else {
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $packageVersion = ($meta.packages | Where-Object { $_.name -eq 'lyric-server' }).version
+          if ($packageVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Cargo version '$packageVersion' is not in <major>.<minor>.<patch> format"
+          }
+          $packageTag = "v$packageVersion"
+          $packageVersionNumber = [version]$packageVersion
+
+          $latestTag = git tag --sort=-v:refname | Select-Object -First 1
+
+          if (-not $latestTag) {
+            $tag = $packageTag
+          } elseif ($latestTag -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
+            throw "Latest tag '$latestTag' is not in v<major>.<minor>.<patch> format"
+          } else {
+            $major = [int]$matches[1]
+            $minor = [int]$matches[2]
+            $patch = [int]$matches[3] + 1
+            $nextVersion = [version]::new($major, $minor, $patch)
+            if ($packageVersionNumber -gt $nextVersion) {
+              $tag = $packageTag
+            } else {
+              $tag = "v$nextVersion"
+            }
+          }
+        }
+
+        $existing = git tag -l $tag
+        if ($existing) {
+          throw "Tag '$tag' already exists"
+        }
+
+        "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        Write-Host "Release tag: $tag"
+
+    - name: Create and push tag
+      shell: powershell
+      run: |
+        $tag = "${{ steps.version.outputs.tag }}"
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git tag $tag
+        git push origin $tag
+
+    - name: Use Node.js 24
+      uses: actions/setup-node@v4
+      with:
+        node-version: 24.13.0
+        cache: npm
+        cache-dependency-path: client/package-lock.json
+
+    - name: Ensure 7-Zip is available
+      shell: powershell
+      run: |
+        if (Get-Command 7z -ErrorAction SilentlyContinue) {
+          Write-Host "7-Zip already available"
+          exit 0
+        }
+        choco install 7zip -y
+
+    # build.rs runs `npm ci` + `npm run build` in client/ and embeds the result
+    # into the exe, so the release is a single self-contained file.
+    - name: Build server and client
+      run: cargo build --release -p lyric-server
+
+    - name: Package
+      shell: powershell
+      run: |
+        New-Item -ItemType Directory -Force -Path dist | Out-Null
+        # Floating Lyrics downloads the first .exe asset of the latest release.
+        Copy-Item target/release/lyric-server.exe dist/lyrics-server-x64.exe
+        Push-Location dist
+        7z a -t7z -mx=9 lyrics-server-x64.7z lyrics-server-x64.exe
+        Pop-Location
+
+    # Run the exe from an empty folder (no lyric-client next to it) to prove the
+    # client is embedded and that the URLs Floating Lyrics depends on work.
+    - name: Smoke test
+      shell: powershell
+      run: |
+        $dir = "smoke"
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Copy-Item dist/lyrics-server-x64.exe $dir
+        $p = Start-Process -FilePath "$dir/lyrics-server-x64.exe" -WorkingDirectory $dir -PassThru `
+          -RedirectStandardOutput "smoke.out" -RedirectStandardError "smoke.err"
+        $ok = $false
+        try {
+          for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
+            Start-Sleep -Seconds 1
+            try {
+              $r = Invoke-WebRequest "http://127.0.0.1:1312/lyrics/" -UseBasicParsing -TimeoutSec 3
+              if ($r.StatusCode -eq 200 -and $r.Content -match '_app/') { $ok = $true }
+            } catch {}
+          }
+          if (-not $ok) {
+            Get-Content smoke.out, smoke.err -ErrorAction SilentlyContinue
+            throw "Server did not serve the embedded client at /lyrics/"
+          }
+          Write-Host "GET /lyrics/ -> 200 with embedded client"
+        } finally {
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }
+
+    - name: Show build sizes
+      shell: powershell
+      run: |
+        Get-ChildItem dist -File | Select-Object Name, Length | Format-Table -AutoSize
+
+    - name: Create GitHub release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ steps.version.outputs.tag }}
+        name: ${{ steps.version.outputs.tag }}
+        generate_release_notes: true
+        files: |
+          dist/lyrics-server-x64.exe
+          dist/lyrics-server-x64.7z

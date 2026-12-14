@@ -21,6 +21,8 @@ pub fn mime_for_extension(ext: &str) -> &'static str {
         ".ico" => "image/x-icon",
         ".webp" => "image/webp",
         ".webm" => "audio/webm",
+        ".woff2" => "font/woff2",
+        ".woff" => "font/woff",
         _ => "application/octet-stream",
     }
 }
@@ -314,6 +316,97 @@ pub async fn serve_static(
                 .unwrap_or_else(|_| not_found())
         }
     }
+}
+
+/// The Svelte client, compiled into the executable by `build.rs`
+/// (`$OUT_DIR/lyric-client/lyrics/...` mirrors the `/lyrics/...` URL space).
+#[derive(rust_embed::RustEmbed)]
+#[folder = "$OUT_DIR/lyric-client"]
+struct ClientAssets;
+
+/// True when a client build was embedded into this executable.
+pub fn embedded_client_available() -> bool {
+    ClientAssets::get("lyrics/index.html").is_some()
+}
+
+/// Serves an embedded client file for a `/lyrics/...` request.
+pub fn serve_embedded(method: &Method, uri: &Uri, headers: &HeaderMap) -> Response {
+    let Some(decoded) = percent_decode(uri.path()) else {
+        return not_found();
+    };
+    let mut key = decoded.trim_start_matches('/').to_string();
+    if key.split('/').any(|segment| segment == "..") {
+        return forbidden();
+    }
+    if key.ends_with('/') {
+        key.push_str("index.html");
+    }
+    let Some(file) = ClientAssets::get(&key) else {
+        return not_found();
+    };
+
+    let ext = Path::new(&key)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_lowercase()))
+        .unwrap_or_default();
+    let size = file.data.len() as u64;
+    let is_compressible = is_compressible_extension(&ext) && size >= STATIC_COMPRESSION_MIN_BYTES;
+    let encoding = if is_compressible {
+        pick_content_encoding(header_str(headers, header::ACCEPT_ENCODING))
+    } else {
+        None
+    };
+    let hash: String = file
+        .metadata
+        .sha256_hash()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let etag = format!("W/\"{hash}\"");
+    // Vite fingerprints everything under _app/immutable, so it can be cached forever.
+    let cache_control = if key.contains("/_app/immutable/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::ETAG, etag.as_str())
+        .header(header::CACHE_CONTROL, cache_control)
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CONTENT_TYPE, mime_for_extension(&ext));
+    if is_compressible {
+        builder = builder.header(header::VARY, "Accept-Encoding");
+    }
+    if let Some(encoding) = encoding {
+        builder = builder.header(header::CONTENT_ENCODING, encoding);
+    }
+
+    if let Some(if_none_match) = header_str(headers, header::IF_NONE_MATCH) {
+        if if_none_match.split(',').any(|value| value.trim() == etag) {
+            return builder
+                .status(StatusCode::NOT_MODIFIED)
+                .body(Body::empty())
+                .unwrap_or_else(|_| not_found());
+        }
+    }
+    if method == Method::HEAD {
+        return builder.body(Body::empty()).unwrap_or_else(|_| not_found());
+    }
+
+    let body: Vec<u8> = match encoding {
+        Some(encoding) => match compress(&file.data, encoding) {
+            Ok(compressed) => compressed,
+            Err(_) => return not_found(),
+        },
+        None => file.data.into_owned(),
+    };
+    builder
+        .header(header::CONTENT_LENGTH, body.len().to_string())
+        .body(Body::from(body))
+        .unwrap_or_else(|_| not_found())
 }
 
 /// Port of the `/lyrics` page cache: read once, cached for the process life.
