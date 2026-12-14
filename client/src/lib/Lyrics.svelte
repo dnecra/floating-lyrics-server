@@ -182,6 +182,22 @@
 	let driftRun: AnimationPlaybackControls | undefined;
 	let fadeRun: AnimationPlaybackControls | undefined;
 
+	// When playback reaches an empty/end state, fade the lyric group away instead
+	// of letting the final frame disappear abruptly. A new lyric payload restores it.
+	$effect(() => {
+		const hasLyrics = lines.length > 0;
+		if (calm()) {
+			fadeRun?.stop();
+			fade.set(hasLyrics ? 1 : 0);
+			return;
+		}
+		fadeRun?.stop();
+		fadeRun = animate(fade, hasLyrics ? 1 : 0, {
+			duration: 0.48,
+			ease: 'easeInOut'
+		});
+	});
+
 	onMount(() => {
 		const stopDrift = drift.on('change', (v) => (region.style.translate = v ? `0 ${v}px` : ''));
 		const stopFade = fade.on('change', (v) => (region.style.opacity = v >= 1 ? '' : String(v)));

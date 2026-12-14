@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { fade } from 'svelte/transition';
 	import { MediaQuery } from 'svelte/reactivity';
 	import AmbientBg from '#lib/ambient-bg.svelte';
 	import DebugPanel from '#lib/DebugPanel.svelte';
@@ -97,7 +98,7 @@
 
 	<!-- an each, not a key block: a deck on its way out keeps its own id -->
 	{#each [deck] as id (id)}
-		<div class="deck">
+		<div class="deck" out:fade={{ duration: 480, easing: (t) => t * (2 - t) }}> 
 			<LyricDeck
 				live={id === server.songId}
 				desktop={desktop.current}
