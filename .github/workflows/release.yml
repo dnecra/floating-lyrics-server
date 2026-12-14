@@ -17,12 +17,16 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
   release:
     runs-on: windows-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
@@ -32,17 +36,30 @@ jobs:
     - name: Cache Rust build
       uses: Swatinem/rust-cache@v2
 
+    # The server itself is pure Rust, but build.rs compiles the Svelte web
+    # client with npm and embeds it into the exe, so the release build still
+    # needs Node.js. Set SKIP_CLIENT_BUILD=1 to release a server-only exe.
+    - name: Setup Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        cache: npm
+        cache-dependency-path: client/package-lock.json
+
     - name: Determine release tag
       id: version
-      shell: powershell
+      env:
+        TAG_INPUT: ${{ github.event.inputs.tag }}
       run: |
-        $manualTag = "${{ github.event.inputs.tag }}".Trim()
+        $manualTag = "$env:TAG_INPUT".Trim()
 
         if ($manualTag) {
           if ($manualTag -notmatch '^v\d+\.\d+\.\d+$') {
             throw "Tag must look like v1.4.0"
           }
-
+          if (git tag -l $manualTag) {
+            Write-Host "Tag $manualTag already exists; the release step will update that release."
+          }
           $tag = $manualTag
         } else {
           $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
@@ -50,80 +67,52 @@ jobs:
           if ($packageVersion -notmatch '^\d+\.\d+\.\d+$') {
             throw "Cargo version '$packageVersion' is not in <major>.<minor>.<patch> format"
           }
-          $packageTag = "v$packageVersion"
-          $packageVersionNumber = [version]$packageVersion
 
-          $latestTag = git tag --sort=-v:refname | Select-Object -First 1
-
+          $latestTag = git tag -l 'v*' --sort=-v:refname | Select-Object -First 1
           if (-not $latestTag) {
-            $tag = $packageTag
+            $tag = "v$packageVersion"
           } elseif ($latestTag -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
             throw "Latest tag '$latestTag' is not in v<major>.<minor>.<patch> format"
           } else {
-            $major = [int]$matches[1]
-            $minor = [int]$matches[2]
-            $patch = [int]$matches[3] + 1
-            $nextVersion = [version]::new($major, $minor, $patch)
-            if ($packageVersionNumber -gt $nextVersion) {
-              $tag = $packageTag
+            $nextVersion = [version]::new([int]$matches[1], [int]$matches[2], [int]$matches[3] + 1)
+            if ([version]$packageVersion -gt $nextVersion) {
+              $tag = "v$packageVersion"
             } else {
               $tag = "v$nextVersion"
             }
           }
+
+          # A failed earlier run can leave a tag behind without a release.
+          while (git tag -l $tag) {
+            $version = [version]$tag.TrimStart('v')
+            $tag = "v$($version.Major).$($version.Minor).$($version.Build + 1)"
+          }
         }
 
-        $existing = git tag -l $tag
-        if ($existing) {
-          throw "Tag '$tag' already exists"
-        }
-
-        "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding ascii
         Write-Host "Release tag: $tag"
 
-    - name: Create and push tag
-      shell: powershell
-      run: |
-        $tag = "${{ steps.version.outputs.tag }}"
-        git config user.name "github-actions[bot]"
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git tag $tag
-        git push origin $tag
-
-    - name: Use Node.js 24
-      uses: actions/setup-node@v4
-      with:
-        node-version: 24.13.0
-        cache: npm
-        cache-dependency-path: client/package-lock.json
-
-    - name: Ensure 7-Zip is available
-      shell: powershell
-      run: |
-        if (Get-Command 7z -ErrorAction SilentlyContinue) {
-          Write-Host "7-Zip already available"
-          exit 0
-        }
-        choco install 7zip -y
-
-    # build.rs runs `npm ci` + `npm run build` in client/ and embeds the result
-    # into the exe, so the release is a single self-contained file.
-    - name: Build server and client
+    - name: Build server (embeds the web client)
       run: cargo build --release -p lyric-server
 
     - name: Package
-      shell: powershell
       run: |
         New-Item -ItemType Directory -Force -Path dist | Out-Null
         # Floating Lyrics downloads the first .exe asset of the latest release.
         Copy-Item target/release/lyric-server.exe dist/lyrics-server-x64.exe
+
+        # 7-Zip ships with windows-latest; fall back to its install path if it is not on PATH.
+        $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+        if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
         Push-Location dist
-        7z a -t7z -mx=9 lyrics-server-x64.7z lyrics-server-x64.exe
+        & $sevenZip a -t7z -mx=9 lyrics-server-x64.7z lyrics-server-x64.exe
         Pop-Location
+
+        Get-ChildItem dist -File | Select-Object Name, Length | Format-Table -AutoSize
 
     # Run the exe from an empty folder (no lyric-client next to it) to prove the
     # client is embedded and that the URLs Floating Lyrics depends on work.
     - name: Smoke test
-      shell: powershell
       run: |
         $dir = "smoke"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -148,17 +137,17 @@ jobs:
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         }
 
-    - name: Show build sizes
-      shell: powershell
-      run: |
-        Get-ChildItem dist -File | Select-Object Name, Length | Format-Table -AutoSize
-
+    # The tag is created here, only after the build and smoke test passed, so a
+    # failed run leaves no tag behind. Re-running with an existing tag updates
+    # that release's assets.
     - name: Create GitHub release
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         tag_name: ${{ steps.version.outputs.tag }}
+        target_commitish: ${{ github.sha }}
         name: ${{ steps.version.outputs.tag }}
         generate_release_notes: true
+        fail_on_unmatched_files: true
         files: |
           dist/lyrics-server-x64.exe
           dist/lyrics-server-x64.7z
