@@ -102,6 +102,8 @@
 	// each row starts its own wave after the one above it
 	const ROW = 240;
 	const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+	let devFancyDisabled = $state(false);
+	const fancyOff = () => devFancyDisabled;
 
 	// One spring value per line is the only thing that ever writes its position.
 	type Row = {
@@ -146,10 +148,16 @@
 
 	onMount(() => {
 		let alive = true;
+		const root = document.documentElement;
+		devFancyDisabled = root.classList.contains('dev-no-fancy');
+		const classObserver = new MutationObserver(() => {
+			devFancyDisabled = root.classList.contains('dev-no-fancy');
+		});
+		classObserver.observe(root, { attributes: true, attributeFilter: ['class'] });
 		void stage.offsetHeight; // lay out once so the font starts loading
 		const wait = new Promise((done) => setTimeout(done, 1200));
 		Promise.race([document.fonts.ready, wait]).then(() => requestAnimationFrame(() => alive && (ready = true)));
-		return () => (alive = false);
+		return () => { alive = false; classObserver.disconnect(); };
 	});
 
 	// tell the mover whenever the stage or any line changes size
@@ -345,7 +353,7 @@
 							: forward >= 1 && forward <= STEP_MAX && Math.abs(S - lastS) < view * 0.9
 								? 'step'
 								: 'seek'
-		const still = calm() || document.hidden || performance.now() < quietUntil;
+		const still = calm() || fancyOff() || document.hidden || performance.now() < quietUntil;
 		const now = performance.now();
 		const jump = !still && (mode === 'browse' || mode === 'release' || mode === 'seek');
 
@@ -436,6 +444,7 @@
 	$effect(() => {
 		// everything that can change where lines should be
 		void layoutTick;
+		void fancyOff();
 		void zoom;
 		void showRoma;
 		void showTr;
@@ -484,7 +493,7 @@
 		const next = zoom;
 		const ratio = lastZoom / next;
 		lastZoom = next;
-		if (ratio === 1 || !ready || calm()) return;
+		if (ratio === 1 || !ready || calm() || fancyOff()) return;
 		region.style.transformOrigin = `${place === 'left' ? 'left' : place === 'right' ? 'right' : 'center'} ${drawnAt}px`;
 		// the layout is already at its new size: scale the block back so it looks the same as a moment ago
 		const scale = (1 + zoomX) * ratio;
@@ -535,7 +544,8 @@
 	const played = new WeakMap<HTMLElement, { at: number; kind: LyricAnimation }>();
 	const REPLAY_MS = 2500;
 	$effect(() => {
-		if (lyricAnimation !== 'bounce') {
+		void fancyOff();
+		if (fancyOff() || lyricAnimation !== 'bounce') {
 			[...waves.keys()].forEach(settle);
 			return;
 		}
@@ -583,7 +593,7 @@
 	// (`transition:` always reports "both", so this is wired up as separate in: and out:)
 	function reveal(node: HTMLElement, { open }: { open: boolean }) {
 		// rows far off screen just appear or vanish: nobody sees them move
-		if (calm() || !node.closest('.line.near')) return { duration: 0 };
+		if (calm() || fancyOff() || !node.closest('.line.near')) return { duration: 0 };
 		const height = node.offsetHeight;
 		const gap = parseFloat(getComputedStyle(node).marginTop) || 0;
 		// write after every row has been measured, so the page is laid out once, not once per row

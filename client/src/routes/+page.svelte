@@ -21,6 +21,42 @@
 	onMount(() => {
 		embedded = isTauriWebview();
 		document.documentElement.classList.toggle('embedded', embedded);
+
+		// Console controls hide the complete page body without unmounting Svelte.
+		const body = document.body;
+		const hideLyrics = () => body.classList.add('lyrics-window-hidden');
+		const showLyrics = () => body.classList.remove('lyrics-window-hidden');
+		const toggleLyrics = () => body.classList.toggle('lyrics-window-hidden');
+		const consoleWindow = window as Window & {
+			hideLyrics?: () => void;
+			showLyrics?: () => void;
+			toggleLyrics?: () => void;
+		};
+		consoleWindow.hideLyrics = hideLyrics;
+		consoleWindow.showLyrics = showLyrics;
+		consoleWindow.toggleLyrics = toggleLyrics;
+
+		// DevTools visual controls. These are runtime-only and do not touch saved settings.
+		const root = document.documentElement;
+		const toggleBlur = (force?: boolean) => {
+			const disabled = force ?? !root.classList.contains('dev-no-blur');
+			root.classList.toggle('dev-no-blur', disabled);
+			console.log(`Blur: ${disabled ? 'OFF' : 'ON'}`);
+			return disabled;
+		};
+		const toggleFancy = (force?: boolean) => {
+			const disabled = force ?? !root.classList.contains('dev-no-fancy');
+			root.classList.toggle('dev-no-fancy', disabled);
+			console.log(`Fancy animations: ${disabled ? 'OFF (fade preserved)' : 'ON'}`);
+			return disabled;
+		};
+		const consoleVisuals = window as Window & {
+			toggleBlur?: typeof toggleBlur;
+			toggleFancy?: typeof toggleFancy;
+		};
+		consoleVisuals.toggleBlur = toggleBlur;
+		consoleVisuals.toggleFancy = toggleFancy;
+
 		const disconnectServer = server.connect();
 		// Wheel resizes the text instead of scrolling: 4px steps, kept inside the
 		// limits the current lyric width allows (see lyric-limits.ts). Wheel down = smaller.
@@ -31,6 +67,13 @@
 		});
 		return () => {
 			document.documentElement.classList.remove('embedded');
+			body.classList.remove('lyrics-window-hidden');
+			if (consoleWindow.hideLyrics === hideLyrics) delete consoleWindow.hideLyrics;
+			if (consoleWindow.showLyrics === showLyrics) delete consoleWindow.showLyrics;
+			if (consoleWindow.toggleLyrics === toggleLyrics) delete consoleWindow.toggleLyrics;
+			if (consoleVisuals.toggleBlur === toggleBlur) delete consoleVisuals.toggleBlur;
+			if (consoleVisuals.toggleFancy === toggleFancy) delete consoleVisuals.toggleFancy;
+			root.classList.remove('dev-no-blur', 'dev-no-fancy');
 			detachWheel();
 			disconnectServer();
 		};

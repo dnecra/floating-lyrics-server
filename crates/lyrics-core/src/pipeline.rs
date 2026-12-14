@@ -15,7 +15,7 @@ use crate::cache::{
 };
 use crate::js;
 use crate::language::{
-    get_translation_language_meta, is_eligible_translation_line, TranslationLanguageMeta,
+    get_translation_language_meta, select_translatable_lines, TranslationLanguageMeta,
 };
 use crate::lrc_red::LrcRedClient;
 use crate::lrclib::LrclibClient;
@@ -302,11 +302,17 @@ impl Pipeline {
         if synced_lines.is_empty() {
             return json!({});
         }
-        // Every lyric line is sent; the service detects the language of each,
-        // and English lines come back with nothing to show.
+        // Only lines that contain non-English text are sent: English lines
+        // would just come back unchanged and cost a request slot each. The
+        // selection looks at the whole song, so one odd detection on an
+        // English line is not taken for a foreign lyric.
+        let texts: Vec<String> = synced_lines.iter().map(|line| line.text.clone()).collect();
+        let keep = select_translatable_lines(self.romanizer.as_ref(), &texts);
         let eligible: Vec<&SyncedLine> = synced_lines
             .iter()
-            .filter(|line| is_eligible_translation_line(&line.text))
+            .zip(&keep)
+            .filter(|(_, keep)| **keep)
+            .map(|(line, _)| line)
             .collect();
         if eligible.is_empty() {
             return json!({});
@@ -318,6 +324,10 @@ impl Pipeline {
             let Some(translated) = result.lines.get(index).filter(|t| !t.text.is_empty()) else {
                 continue;
             };
+            // Never attach a translation to a line the service read as English.
+            if translated.language == "en" {
+                continue;
+            }
             translated_synced.push(json!({
                 "time": line.time,
                 "text": translated.text,
@@ -674,6 +684,9 @@ impl Pipeline {
         options: &FetchOptions,
     ) -> Option<Value> {
         let fetch_started = std::time::Instant::now();
+        // A candidate picked while this fetch runs must win: if the cache was
+        // written meanwhile, this (older) result is not saved over it.
+        let cache_generation = self.lyrics_cache.generation(video_id);
         crate::log::log_once(
             "LYRICS",
             &format!("Fetching for: \"{title}\" by \"{artist}\" ({video_id})"),
@@ -821,7 +834,13 @@ impl Pipeline {
             provider,
             matched_candidate.as_deref(),
         ));
-        if let Err(error) = self
+        if self.lyrics_cache.generation(video_id) != cache_generation {
+            crate::log::log_event(
+                "info",
+                "LYRICS-CACHE",
+                &format!("Newer lyrics were cached meanwhile for {video_id}; keeping them"),
+            );
+        } else if let Err(error) = self
             .lyrics_cache
             .save(video_id, artist, title, entry)
             .await
@@ -995,6 +1014,25 @@ impl Pipeline {
             .map(|(item, _)| build_lyrics_data_from_candidate(item))
             .unwrap_or(Value::Null);
         let matched_candidate = selected.map(|(_, matched)| matched.clone());
+        let total_candidates = candidates.len();
+        match selected {
+            Some((item, matched)) => crate::log::log_event(
+                "success",
+                "LYRICS",
+                &format!(
+                    "[CANDIDATE] showing {}/{total_candidates} ({}) for: {title} by {artist} (matched: {matched})",
+                    safe_offset + 1,
+                    sync_label(lyric_sync(item))
+                ),
+            ),
+            None => crate::log::log_event(
+                "warn",
+                "LYRICS",
+                &format!(
+                    "[CANDIDATE] no lyrics at offset {safe_offset} ({total_candidates} candidates) for: {title} by {artist}"
+                ),
+            ),
+        }
 
         if data.is_null() || !has_synced_lyrics(&data) {
             return CandidateResult {
@@ -1072,7 +1110,8 @@ fn lrc_line_count(value: Option<&Value>) -> usize {
 }
 
 /// Bump when saved translations need to be redone.
-const TRANSLATION_REVISION: u32 = 3;
+/// 4: only non-English lines are translated.
+const TRANSLATION_REVISION: u32 = 4;
 
 /// The song's language, for display and exclusions: the most common one among
 /// the translated lines, so a Spanish/English song is `es`.
@@ -1303,6 +1342,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn picked_candidate_overwrites_the_cache_and_is_served_from_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrics-pipeline-candidate-{}",
+            crate::cache::now_ms()
+        ));
+        let mock = spawn_mock(vec![(
+            "/api/search",
+            json!([
+                {
+                    "trackName": "Song", "artistName": "Artist", "duration": 200,
+                    "syncedLyrics": "[00:01.00] first candidate"
+                },
+                {
+                    "trackName": "Song", "artistName": "Artist", "duration": 192,
+                    "syncedLyrics": "[00:01.00] second candidate"
+                }
+            ])
+            .to_string(),
+        )])
+        .await;
+        let naming = Arc::new(CacheNaming::new());
+        let pipeline = Pipeline::new(
+            Arc::new(DetectEs),
+            LrcRedClient::new(mock.clone()),
+            LrclibClient::new(mock.clone()),
+            TranslateClient::new(format!("{mock}/translate_a")),
+            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
+        );
+
+        let initial = pipeline
+            .fetch_lyrics("vid3", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
+            .await;
+        assert!(initial.success, "{initial:?}");
+        assert_eq!(
+            initial.data.unwrap()["syncedLyrics"],
+            json!("[00:01.00] first candidate")
+        );
+
+        // Asking for the next candidate replaces the cached lyrics.
+        let picked = pipeline
+            .fetch_lyrics_candidate(
+                "vid3",
+                "Artist",
+                "Song",
+                "",
+                200.0,
+                1,
+                None,
+                &FetchOptions::default(),
+            )
+            .await;
+        assert!(picked.success, "{picked:?}");
+        assert_eq!(picked.candidate_offset, 1);
+        assert_eq!(picked.total_candidates, 2);
+
+        // The regular fetch now serves the picked candidate from the cache.
+        let again = pipeline
+            .fetch_lyrics("vid3", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
+            .await;
+        assert!(again.success);
+        assert!(again.cached);
+        assert_eq!(
+            again.data.unwrap()["syncedLyrics"],
+            json!("[00:01.00] second candidate")
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
     async fn plain_only_cache_is_not_served() {
         let dir = std::env::temp_dir().join(format!("lyrics-pipeline-test2-{}", crate::cache::now_ms()));
         let naming = Arc::new(CacheNaming::new());
@@ -1526,7 +1637,7 @@ mod tests {
             )
             .await;
         let pipeline = Pipeline::new(
-            Arc::new(crate::romanization::NoopRomanizer),
+            Arc::new(DetectEs),
             LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
             TranslateClient::new(format!("{mock}/translate_a")),

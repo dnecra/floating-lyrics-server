@@ -25,11 +25,12 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-The server enables Japanese, Chinese and Korean romanization by default:
-`lyrics-romanize` is built with the `ja` and `zh` features in
-`crates/lyric-server/Cargo.toml`. The features stay optional at the crate level
-so a standalone `lyrics-romanize` build can skip the heavy lindera/pinyin
-dependencies:
+The server enables Japanese, Chinese and Korean romanization and language
+detection by default: `lyrics-romanize` is built with the `ja`, `zh` and
+`detect` features in `crates/lyric-server/Cargo.toml`. Detection decides which
+lyric lines actually contain non-English text, so only those are translated.
+The features stay optional at the crate level so a standalone
+`lyrics-romanize` build can skip the heavy lindera/pinyin/lingua dependencies:
 
 ```powershell
 cargo test -p lyrics-romanize --features detect   # lingua language detection
@@ -64,6 +65,10 @@ ignored (the helper process and JS module unloading no longer exist).
   line-synced lyrics and LRCLIB may have word-synced ones.
 - Word-synced lyrics are always preferred over line-synced ones; plain
   (untimed) lyrics are never served or cached.
+- A cached song is served from the cache without asking the providers again.
+  Only a lyrics-candidate request re-fetches, and the picked candidate
+  overwrites the cache (a fetch that started earlier never overwrites it).
+  Candidate swaps are logged with the shown index and the total count.
 - lrc.red's sync model (`word` / `line` / `none`) is represented internally by
   `LyricSync`; the client-facing JSON keys are unchanged.
 

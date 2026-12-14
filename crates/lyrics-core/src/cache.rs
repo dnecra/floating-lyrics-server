@@ -202,6 +202,10 @@ pub struct LyricsCache {
     naming: Arc<CacheNaming>,
     /// The legacy `lyrics-cache.json` map, read once on first miss.
     legacy: tokio::sync::OnceCell<HashMap<String, Value>>,
+    /// Bumped on every save. A slow fetch that started earlier can read it
+    /// before writing and notice that a newer entry (for example a picked
+    /// lyrics candidate) already landed, so it must not overwrite it.
+    generations: Mutex<HashMap<String, u64>>,
 }
 
 impl LyricsCache {
@@ -215,7 +219,17 @@ impl LyricsCache {
             memory: Mutex::new(MemoryCache::new(max_memory_entries)),
             naming,
             legacy: tokio::sync::OnceCell::new(),
+            generations: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Monotonic per-`video_id` save counter (0 before the first save).
+    pub fn generation(&self, video_id: &str) -> u64 {
+        self.generations
+            .lock()
+            .get(video_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn dir(&self) -> &Path {
@@ -359,6 +373,11 @@ impl LyricsCache {
             return Ok(());
         }
         self.memory_set(video_id, Arc::clone(&entry));
+        *self
+            .generations
+            .lock()
+            .entry(video_id.to_string())
+            .or_default() += 1;
         let base = format!(
             "{}-{}",
             sanitize_cache_component(artist),

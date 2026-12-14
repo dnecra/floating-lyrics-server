@@ -1,5 +1,7 @@
 //! Language heuristics for translation delivery.
 
+use std::collections::HashMap;
+
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -78,6 +80,54 @@ pub fn should_translate_lyric_line(romanizer: &dyn Romanizer, text: &str) -> boo
         return false;
     }
     !matches!(detected.as_str(), "en" | "eng")
+}
+
+/// Picks the lines worth translating from a whole song.
+///
+/// Same rules as [`should_translate_lyric_line`], except that when English is
+/// the majority language a Latin-script line is only kept if its detected
+/// language also appears on another line. Short English lines are often
+/// misdetected as some other language, and sending them would translate
+/// English lyrics.
+pub fn select_translatable_lines(romanizer: &dyn Romanizer, lines: &[String]) -> Vec<bool> {
+    let detected: Vec<Option<String>> = lines
+        .iter()
+        .map(|line| {
+            romanizer
+                .detect_language(line.trim())
+                .map(|language| language.trim().to_lowercase())
+        })
+        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for language in detected.iter().flatten() {
+        *counts.entry(language.clone()).or_default() += 1;
+    }
+    let english = counts.get("en").copied().unwrap_or(0) + counts.get("eng").copied().unwrap_or(0);
+    let mostly_english = english * 2 > lines.len();
+
+    lines
+        .iter()
+        .zip(&detected)
+        .map(|(line, language)| {
+            let normalized = line.trim();
+            if !is_eligible_translation_line(normalized) {
+                return false;
+            }
+            if has_japanese(normalized) || has_korean(normalized) || has_chinese(normalized) {
+                return true;
+            }
+            if has_strong_non_english_latin_signal(normalized) {
+                return true;
+            }
+            match language.as_deref() {
+                Some(lang) if !matches!(lang, "" | "en" | "eng") => {
+                    let count = counts.get(lang).copied().unwrap_or(0);
+                    count >= 2 || !mostly_english
+                }
+                _ => false,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +376,53 @@ mod tests {
         assert_eq!(analysis.eligible_line_count, 2);
         assert!(analysis.is_likely_non_english);
         assert!(analysis.is_romanizable);
+    }
+
+    struct DetectLines;
+
+    impl Romanizer for DetectLines {
+        fn detect_language(&self, text: &str) -> Option<String> {
+            if text.contains("quiero") || text.contains("hola") {
+                Some("es".into())
+            } else if text.contains("logic") {
+                Some("pl".into())
+            } else if text.contains("hello") || text.contains("stop") {
+                Some("en".into())
+            } else {
+                None
+            }
+        }
+        fn romanize_japanese(&self, _text: &str) -> Option<String> {
+            None
+        }
+        fn romanize_korean(&self, _text: &str) -> Option<String> {
+            None
+        }
+        fn romanize_chinese(&self, _text: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_lone_odd_detection_on_an_english_song_is_not_translated() {
+        let lines: Vec<String> = ["hello there", "stop the tears", "how is my logic", "hello again"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            select_translatable_lines(&DetectLines, &lines),
+            vec![false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn foreign_lines_of_a_foreign_song_are_translated() {
+        let lines: Vec<String> = ["te quiero", "hola amigo", "hello"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            select_translatable_lines(&DetectLines, &lines),
+            vec![true, true, false]
+        );
     }
 
     #[test]

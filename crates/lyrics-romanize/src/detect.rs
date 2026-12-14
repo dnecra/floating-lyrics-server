@@ -26,33 +26,42 @@ pub fn detect(text: &str) -> Option<String> {
 }
 
 #[cfg(feature = "detect")]
-fn lingua_impl(text: &str) -> Option<String> {
+fn detector() -> &'static lingua::LanguageDetector {
+    use std::sync::OnceLock;
+
     use lingua::{Language, LanguageDetectorBuilder};
 
-    let languages = [
-        Language::English,
-        Language::Japanese,
-        Language::Korean,
-        Language::Chinese,
-        Language::Spanish,
-        Language::French,
-        Language::German,
-        Language::Italian,
-        Language::Portuguese,
-        Language::Dutch,
-        Language::Russian,
-        Language::Hindi,
-        Language::Indonesian,
-        Language::Polish,
-        Language::Turkish,
-        Language::Vietnamese,
-        Language::Thai,
-        Language::Arabic,
-        Language::Swedish,
-        Language::Tagalog,
-    ];
-    let detector = LanguageDetectorBuilder::from_languages(&languages).build();
-    detector
+    static DETECTOR: OnceLock<lingua::LanguageDetector> = OnceLock::new();
+    DETECTOR.get_or_init(|| {
+        let languages = [
+            Language::English,
+            Language::Japanese,
+            Language::Korean,
+            Language::Chinese,
+            Language::Spanish,
+            Language::French,
+            Language::German,
+            Language::Italian,
+            Language::Portuguese,
+            Language::Dutch,
+            Language::Russian,
+            Language::Hindi,
+            Language::Indonesian,
+            Language::Polish,
+            Language::Turkish,
+            Language::Vietnamese,
+            Language::Thai,
+            Language::Arabic,
+            Language::Swedish,
+            Language::Tagalog,
+        ];
+        LanguageDetectorBuilder::from_languages(&languages).build()
+    })
+}
+
+#[cfg(feature = "detect")]
+fn lingua_impl(text: &str) -> Option<String> {
+    detector()
         .detect_language_of(text)
         .map(|language| language_code(language).to_string())
 }

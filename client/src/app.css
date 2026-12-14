@@ -64,6 +64,22 @@ body {
 	font-synthesis: none;
 	user-select: none;
 	-webkit-user-select: none;
+	opacity: 1;
+	visibility: visible;
+	transition: opacity 1400ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+}
+
+/* Fade the complete page, including the ambient background, without stopping playback. */
+body.lyrics-window-hidden {
+	opacity: 0;
+	visibility: hidden;
+	pointer-events: none;
+	transition: opacity 1400ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 1400ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	body,
+	body.lyrics-window-hidden { transition-duration: 1ms; }
 }
 /* ---- layout ----------------------------------------------------------
    .window is a two-row grid: lyrics on top; song info and controls share the bottom cell. */
@@ -193,7 +209,7 @@ body {
 }
 /* word-synced lines: words dim until their timestamp is reached */
 .word {
-	transition: opacity 420ms ease;
+	transition: opacity 1400ms ease;
 }
 .word.unsung {
 	opacity: 0.3;
@@ -237,3 +253,32 @@ body {
    On the line's rows, because Lyrics.svelte animates the opacity of .line itself. */
 .line > * { transition: opacity 0.45s ease; }
 .line.past-blank > * { opacity: 0; transition-duration: 2s; }
+
+
+/* DevTools runtime overrides: toggleBlur() and toggleFancy(). */
+html.dev-no-blur .line {
+	filter: none !important;
+}
+
+/* Disable decorative/morphing motion while retaining opacity fades, including
+   Svelte's song-change fade and lyric/word fade transitions. */
+html.dev-no-fancy .ambient-bg i,
+html.dev-no-fancy .ambient-bg .grain {
+	animation: none !important;
+}
+html.dev-no-fancy .lyric-container.settled {
+	transition: none !important;
+}
+html.dev-no-fancy .line {
+	transition-property: opacity !important;
+}
+html.dev-no-fancy .word {
+	transition-property: opacity !important;
+}
+html.dev-no-fancy .word .glow {
+	display: none !important;
+}
+html.dev-no-fancy .lyric-region.entering .line {
+	transition-duration: 0.45s !important;
+	transition-delay: 0s !important;
+}

@@ -360,6 +360,12 @@
 
 <!-- lies over the lyric column; its edges are the drag handles -->
 <div class="width-guide" data-visible={open} style:width={`${width}%`} role="group" aria-label="Lyrics width">
+	<div class={`scroll-hint ${place === 'right' ? 'at-start' : 'at-end'}`} aria-hidden="true">
+		<svg viewBox="0 0 20 28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+			<path class="scroll-arrow scroll-arrow-up" d="m5 9 5-5 5 5" />
+			<path class="scroll-arrow scroll-arrow-down" d="m5 19 5 5 5-5" />
+		</svg>
+	</div>
 	{#each place === 'left' ? ['end'] : place === 'right' ? ['start'] : ['start', 'end'] as side (side)}
 		<button
 			class={`edge ${side}`}
@@ -501,6 +507,33 @@
 		transition: opacity 0.2s;
 	}
 	.width-guide[data-visible='false'] { opacity: 0; }
+	.scroll-hint {
+		position: absolute;
+		top: 50%;
+		translate: 0 -50%;
+		width: 28px;
+		height: 36px;
+		display: grid;
+		place-items: center;
+		border: 1px solid rgba(255, 255, 255, 0.2);
+		border-radius: 999px;
+		background: rgba(12, 12, 12, 0.48);
+		color: rgba(255, 255, 255, 0.82);
+		 pointer-events: none;
+		opacity: 0;
+		transition: opacity 0.3s ease;
+	}
+	/* Center the indicator on the same vertical edge as the active width drag handle. */
+	.scroll-hint.at-end { right: -14px; }
+	.scroll-hint.at-start { left: -14px; }
+	.width-guide[data-visible='true'] .scroll-hint { opacity: 1; }
+	.scroll-hint svg { width: 14px; height: 22px; overflow: visible; }
+	.scroll-arrow { animation: scroll-nudge 1.35s ease-in-out infinite; }
+	.scroll-arrow-down { animation-delay: 0.18s; }
+	@keyframes scroll-nudge {
+		0%, 100% { opacity: 0.38; translate: 0 0; }
+		50% { opacity: 1; translate: 0 2px; }
+	}
 	.edge {
 		position: absolute;
 		top: 0;
@@ -545,8 +578,10 @@
 
 	@media (prefers-reduced-motion: reduce) {
 		.ctl-item,
-		.label {
+		.label,
+		.scroll-hint {
 			transition: none;
 		}
+		.scroll-arrow { animation: none; }
 	}
 </style>
