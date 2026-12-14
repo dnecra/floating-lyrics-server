@@ -15,13 +15,6 @@ use std::{env, fs, io};
 fn main() {
     println!("cargo:rerun-if-env-changed=LYRIC_CLIENT_DIR");
     println!("cargo:rerun-if-env-changed=SKIP_CLIENT_BUILD");
-    // Release builds must always embed a fresh client: cargo reruns a build
-    // script whenever a rerun-if-changed path is missing, so this never-created
-    // path forces the client build into every `cargo build --release`.
-    // Debug/check builds stay incremental. Opt out with SKIP_CLIENT_BUILD=1.
-    if env::var("PROFILE").map(|p| p == "release").unwrap_or(false) {
-        println!("cargo:rerun-if-changed=.embed-client-always");
-    }
 
     // rust-embed needs this folder to exist even when the client isn't built.
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
