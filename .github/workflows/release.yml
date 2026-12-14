@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    branches: [ "master" ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (example: v2.1.0). Leave empty to use the Cargo.toml version when it is newer, otherwise increment the latest patch tag.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+
+    - name: Determine release tag
+      id: version
+      shell: powershell
+      run: |
+        $manualTag = "${{ github.event.inputs.tag }}".Trim()
+
+        if ($manualTag) {
+          if ($manualTag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Tag must look like v1.4.0"
+          }
+
+          $tag = $manualTag
+        } else {
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $packageVersion = ($meta.packages | Where-Object { $_.name -eq 'lyric-server' }).version
+          if ($packageVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Cargo version '$packageVersion' is not in <major>.<minor>.<patch> format"
+          }
+          $packageTag = "v$packageVersion"
+          $packageVersionNumber = [version]$packageVersion
+
+          $latestTag = git tag --sort=-v:refname | Select-Object -First 1
+
+          if (-not $latestTag) {
+            $tag = $packageTag
+          } elseif ($latestTag -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
+            throw "Latest tag '$latestTag' is not in v<major>.<minor>.<patch> format"
+          } else {
+            $major = [int]$matches[1]
+            $minor = [int]$matches[2]
+            $patch = [int]$matches[3] + 1
+            $nextVersion = [version]::new($major, $minor, $patch)
+            if ($packageVersionNumber -gt $nextVersion) {
+              $tag = $packageTag
+            } else {
+              $tag = "v$nextVersion"
+            }
+          }
+        }
+
+        $existing = git tag -l $tag
+        if ($existing) {
+          throw "Tag '$tag' already exists"
+        }
+
+        "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        Write-Host "Release tag: $tag"
+
+    - name: Create and push tag
+      shell: powershell
+      run: |
+        $tag = "${{ steps.version.outputs.tag }}"
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git tag $tag
+        git push origin $tag
+
+    - name: Use Node.js 24
+      uses: actions/setup-node@v4
+      with:
+        node-version: 24.13.0
+        cache: npm
+        cache-dependency-path: client/package-lock.json
+
+    - name: Ensure 7-Zip is available
+      shell: powershell
+      run: |
+        if (Get-Command 7z -ErrorAction SilentlyContinue) {
+          Write-Host "7-Zip already available"
+          exit 0
+        }
+        choco install 7zip -y
+
+    # build.rs runs `npm ci` + `npm run build` in client/ and copies the result
+    # to target/release/lyric-client/ next to the exe.
+    - name: Build server and client
+      run: cargo build --release -p lyric-server
+
+    - name: Package
+      id: package
+      shell: powershell
+      run: |
+        $tag = "${{ steps.version.outputs.tag }}"
+        $name = "lyrics-server-$tag-windows-x64"
+        $stage = "dist/$name"
+        New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+        Copy-Item target/release/lyric-server.exe $stage
+        Copy-Item target/release/lyric-client "$stage/lyric-client" -Recurse
+
+        if (-not (Test-Path "$stage/lyric-client/lyrics/index.html")) {
+          throw "Svelte client missing from package"
+        }
+
+        Push-Location dist
+        7z a -t7z -mx=9 "$name.7z" $name
+        7z a -tzip "$name.zip" $name
+        Pop-Location
+
+        "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+    - name: Show build sizes
+      shell: powershell
+      run: |
+        Get-ChildItem dist -File | Select-Object Name, Length | Format-Table -AutoSize
+
+    - name: Create GitHub release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ steps.version.outputs.tag }}
+        name: ${{ steps.version.outputs.tag }}
+        generate_release_notes: true
+        files: |
+          dist/${{ steps.package.outputs.name }}.7z
+          dist/${{ steps.package.outputs.name }}.zip
