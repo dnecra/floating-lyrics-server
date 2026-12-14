@@ -132,14 +132,14 @@ fn default_public_dir() -> PathBuf {
     if second.is_dir() {
         return second;
     }
-    // Development fallback: the Svelte client's static build next to the workspace root.
-    let cwd_sibling = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("..")
-        .join("lyric-client-svelte")
-        .join("build");
-    if cwd_sibling.is_dir() {
-        return cwd_sibling;
+    // Development fallback: the client's build output inside this repo
+    // (works when run from the repo root or from crates/lyric-server).
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    for rel in ["client/build/lyrics", "../../client/build/lyrics"] {
+        let candidate = cwd.join(rel);
+        if candidate.is_dir() {
+            return candidate;
+        }
     }
     first
 }

@@ -357,9 +357,9 @@ async fn api_image_proxy(State(state): State<Arc<AppState>>, uri: Uri) -> Respon
 
 async fn lyrics_page(
     State(state): State<Arc<AppState>>,
-    method: Method,
+    _method: Method,
     uri: Uri,
-    headers: HeaderMap,
+    _headers: HeaderMap,
 ) -> Response {
     // The Svelte client can be deployed under /lyrics/: prefer it over the
     // legacy lyrics.html page when present.
@@ -369,7 +369,17 @@ async fn lyrics_page(
         .map(|metadata| metadata.is_file())
         .unwrap_or(false)
     {
-        return serve_static(&state.config.public_dir, &method, &uri, &headers).await;
+        // The built client uses relative asset URLs, so it must be loaded from
+        // /lyrics/ (trailing slash) or ./_app/... would resolve against /.
+        let location = match uri.query() {
+            Some(query) => format!("/lyrics/?{query}"),
+            None => "/lyrics/".to_string(),
+        };
+        return (
+            StatusCode::PERMANENT_REDIRECT,
+            [(header::LOCATION, location)],
+        )
+            .into_response();
     }
     match state.lyrics_page.get().await {
         Ok(html) => (

@@ -1,0 +1,194 @@
+:root {
+	--bg: #000000;
+	--ink: #ffffff;
+	--text-bg: rgba(18, 18, 18, 1);
+	--text-bg-inset: 0.15em;
+
+	/* One type scale for the whole lyric block, matching the legacy client:
+	   32px desktop (x2 on 4K), and the responsive mobile formula.
+	   Sub-rows are fractions of the main size. */
+	--lyric-size: 32px;
+	/* Legacy line box: round(round(size * 1.16) * 0.85) ≈ 0.97em (31px at 32px). */
+	--lyric-leading: 0.94;
+	--roma-size: 1em;
+	--tr-size: 0.4em;
+	--subline-gap: 4px;
+
+	/* Line states. These mirror the values Lyrics.svelte animates toward. */
+	--line-inactive-opacity: 0.72;
+	--line-active-opacity: 1;
+	--line-browsing-opacity: 0.55;
+	--line-inactive-blur: 2px;
+	--line-inactive-brightness: 0.8;
+	--line-active-brightness: 1;
+	/* Weights match the legacy "bold" preset: main 800, translation 600, and
+	   the original non-Latin row under its romaji at 200. */
+	--line-weight: 800;
+	--line-translation-weight: 600;
+	--line-original-weight: 200;
+	--line-gap: 8px; /* legacy --lyrics-line-gap, scaled by zoom */
+	/* Scroll mode shows a band this many lyric-size units tall (scaled by zoom, never taller than the page). */
+	--window-lines: 10;
+
+	color-scheme: dark;
+}
+
+/* Legacy 4K UI scale doubles the base lyric size. */
+@media (min-width: 3840px), (min-height: 2160px) {
+	:root {
+		--lyric-size: 64px;
+	}
+}
+
+/* Legacy mobile sizing (<= 767px): clamp(16, min(vw*0.09, vh*0.12) - 8, 48) + 16 + 4. */
+@media (max-width: 767px) {
+	:root {
+		--lyric-size: calc(clamp(16px, min(9vw, 12vh) - 8px, 48px) + 20px);
+	}
+}
+
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; overflow: hidden; background: var(--bg); }
+body {
+	color: var(--ink);
+	font-family: 'Inter Tight Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+	font-weight: 400;
+	font-synthesis: none;
+	user-select: none;
+	-webkit-user-select: none;
+}
+.app { color: var(--ink); position: relative; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+
+/* ---- lyric container ------------------------------------------------- */
+
+/* The stage is the area above the dock; the lyrics live in #window at its bottom edge.
+   In scroll mode the window is a band of --window-lines lines (it shrinks on small screens)
+   and the active line stays in the middle of it; in the fixed modes the window is the whole
+   stage and the last kept line rests on the bottom edge. The window fades at the top, and at
+   both ends for the scroll band. The stage only adds a wider fade at the bottom of the scroll
+   band while the controls are up, so they never sit on top of lyrics. */
+@property --fade-bottom { syntax: '<length>'; inherits: true; initial-value: 0px; }
+#stage {
+	flex: 1; min-height: 0; overflow: hidden; position: relative; touch-action: none;
+	display: flex; flex-direction: column; justify-content: flex-end;
+	-webkit-mask-image: linear-gradient(#000 calc(100% - var(--fade-bottom)), transparent);
+	mask-image: linear-gradient(#000 calc(100% - var(--fade-bottom)), transparent);
+	--fade-bottom: 0px;
+	--lyric-window: calc(var(--lyric-size) * var(--z, 1) * var(--window-lines));
+	transition: --fade-bottom 0.22s ease;
+}
+/* Only the scroll band can spare room at its bottom: the fixed modes rest on
+   the bottom edge, so they are never faded for the controls. */
+.app[data-controls='true'] #stage[data-mode='scroll'] { --fade-bottom: 88px; }
+@media (prefers-reduced-motion: reduce) { #stage { transition: none; } }
+
+/* The fixed modes anchor their last kept line on the bottom edge, so only the
+   top fades. The scroll band keeps a fade at both ends around its middle line. */
+#window {
+	position: relative; overflow: hidden; min-height: 0; flex: 1 1 0;
+	-webkit-mask-image: linear-gradient(transparent, #000 22%);
+	mask-image: linear-gradient(transparent, #000 22%);
+}
+#stage[data-mode='scroll'] #window {
+	flex: 0 1 var(--lyric-window);
+	-webkit-mask-image: linear-gradient(transparent, #000 22%, #000 78%, transparent);
+	mask-image: linear-gradient(transparent, #000 22%, #000 78%, transparent);
+}
+
+/* ---- dock: song info and lyric controls share this one slot ----------- */
+
+.dock {
+	/* Match the 28px side padding used by the lyric container and song info,
+	   so the gap under the dock is even with the gaps at the sides. */
+	--dock-bottom: 28px;
+	position: relative; flex: none; z-index: 20;
+	padding-bottom: var(--dock-bottom);
+}
+#lyric-container {
+	position: relative; height: 100%; max-width: 90%; margin: 0 auto;
+	padding: 0 28px; text-align: center; --o: center;
+}
+.app[data-pos='left'] #lyric-container { margin: 0; text-align: left; --o: left; }
+.app[data-pos='right'] #lyric-container { margin: 0 0 0 auto; text-align: right; --o: right; }
+
+/* ---- lyric line ------------------------------------------------------ */
+
+/* Lines sit in normal flow, so they can never overlap. Lyrics.svelte moves them
+   with a `y` transform only. The block is scaled around the active line when zoom changes. */
+.track { position: relative; }
+
+.line {
+	position: relative;
+	margin-bottom: max(8px, calc(var(--line-gap) * var(--z, 1)));
+	transform: translateY(600px); opacity: 0;
+	font-size: calc(var(--lyric-size) * var(--z, 1));
+	font-weight: var(--line-weight);
+	line-height: var(--lyric-leading);
+}
+
+/* only lines around the screen get a layer; Lyrics.svelte toggles .near as lines cross the margin */
+.line.near { will-change: transform; }
+/* more than a screen away: keep its place in the layout, but don't paint it */
+.line:not(.near) { visibility: hidden; }
+.ink { display: flex; flex-direction: column; gap: var(--subline-gap); }
+
+.text { font-size: inherit; font-weight: inherit; line-height: inherit; text-wrap: balance; }
+
+/* romanized + translated rows: italic, sized like the legacy client */
+.sub {
+	display: block;
+	font-style: italic;
+	line-height: 1.11;
+}
+/* romaji is the main row of a romanized line and sits above the original */
+.sub.roma { font-size: var(--roma-size); margin-top: 0; }
+/* the original non-Latin text under its romaji: half size, thin */
+.line.romanized .text {
+	font-size: 0.5em;
+	font-weight: var(--line-original-weight);
+	line-height: 1.17;
+}
+.sub.tr {
+	font-size: var(--tr-size);
+	font-weight: var(--line-translation-weight);
+	letter-spacing: 0.01em;
+	color: color-mix(in srgb, currentColor 88%, white 12%);
+}
+
+/* ---- word boxes ------------------------------------------------------ */
+
+.word {
+	display: inline-block; position: relative; isolation: isolate; white-space: nowrap;
+	padding: 0 var(--text-bg-inset);
+}
+/* word-synced lines: words dim until their timestamp is reached */
+.word {
+	transition: opacity 140ms linear;
+}
+.word.unsung {
+	opacity: 0.3;
+}
+/* text background, one box per word */
+.word::before {
+	content: ''; position: absolute; inset: 0.04em 0 -0.01em 0; z-index: -1;
+	background: var(--text-bg); border-radius: 0.15em; pointer-events: none;
+}
+/* the glow is a still copy of the word; Motion only fades it in and out */
+.glow {
+	position: absolute; inset: 0; padding: inherit; pointer-events: none; opacity: 0;
+	color: transparent;
+	text-shadow: 0 0 0.18em color-mix(in srgb, var(--ink) 90%, transparent),
+		0 0 0.5em color-mix(in srgb, var(--ink) 65%, transparent);
+}
+
+/* Japanese and Chinese stay in one box like the legacy client: words are only
+   split on whitespace, so there is no extra glue padding between characters. */
+.sub .word::before { top: 0.05em; bottom: 0.04em; }
+
+/* text background: off, or the color theme's (set on .app by the page) */
+.app[data-bg='none'] .word::before { opacity: 0; }
+
+/* blank-line cutoff: lines before the latest blank fade out over 2s.
+   On .ink, because Lyrics.svelte animates the opacity of .line itself. */
+.ink { transition: opacity 0.3s ease; }
+.line.past-blank .ink { opacity: 0; transition-duration: 2s; }

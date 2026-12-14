@@ -1,4 +1,14 @@
+# Rust
 /target
-/tools/parity/.oracle-*.tmp.js
-*.7z
-*.zip
+
+# Svelte client (build output and dependencies only; source stays tracked)
+/client/node_modules
+/client/build
+/client/.svelte-kit
+/client/.vite
+/client/vite.config.ts.timestamp-*
+
+# Local env files
+.env
+.env.*
+!.env.example
