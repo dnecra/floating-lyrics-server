@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { animate, motionValue, type AnimationPlaybackControls, type MotionValue } from 'motion';
 	import { onMount, untrack } from 'svelte';
-	import type { LyricAnimation, Line, Place, TimedWord } from './types';
+	import type { LyricMode, LyricAnimation, Line, Place, TimedWord } from './types';
 	import { words } from './words';
 	import { SCROLL_LEAD_MS } from './timing';
 	import { waveReach, waveScale } from './wave-plan';
@@ -21,8 +21,9 @@
 		cutoff?: number;
 		karaoke?: boolean;
 		lyricAnimation?: LyricAnimation;
+		lyricMode?: LyricMode;
 	};
-	let { lines, active, playing = false, showRoma, showTr, zoom, place, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce' }: Props = $props();
+	let { lines, active, playing = false, showRoma, showTr, zoom, place, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce', lyricMode = 'scroll' }: Props = $props();
 
 	const elapsedMs = $derived(elapsed * 1000);
 
@@ -64,7 +65,8 @@
 	const SPAN = 4; // lines this close to the active one get their own spring and layer
 	const TRAVELLED = 32; // px left of a jump when far lines hide again
 
-	const AROUND = 1; // lines kept visible before and after the active one
+	const SINGLE_REACH = 60; // px: the longest slide in single mode
+	const QUIET = 500; // ms without animation after the tab is shown again
 
 	// word stagger: 55ms apart, squeezed on long lines so the last word never lags
 	const delay = (i: number, count: number, start = 80) => Math.round(start + i * Math.min(55, 600 / count));
@@ -158,6 +160,7 @@
 	let lastBrowsing = false;
 	let lastPlace = untrack(() => place);
 	let drawnAt = 0;
+	let lastMode = untrack(() => lyricMode);
 
 	// How far the whole block is still displaced from its resting place (px), and how
 	// visible it is. Both are written straight to the region, never through the lines.
@@ -214,14 +217,16 @@
 			return bottom(i) + (parseFloat(getComputedStyle(at(i)).marginBottom) || 0);
 		};
 		// room under the group, so descenders and the feather never reach the edge of the box
-		const tail = (parseFloat(getComputedStyle(els[0]).fontSize) || 32) * 0.6;
+		// Single mode rests the active line itself on the bottom edge, in every position.
+		const single = lyricMode === 'single';
+		const tail = (parseFloat(getComputedStyle(els[0]).fontSize) || 32) * (single ? 0.25 : 0.6);
 		// before the first line, the first line waits at the focus
 		const focus = Math.max(index, 0);
-		const anchor = slot(focus) + tail;
+		const anchor = (single ? bottom(focus) : slot(focus)) + tail;
 		let follow = view - anchor;
 		let ceil = view - tail - slot(0);
 		let floor = view - tail - slot(els.length - 1);
-		if (place === 'middle') {
+		if (place === 'middle' && !single) {
 			// centred on the screen
 			const centre = window.innerHeight / 2 - stage.offsetTop;
 			follow = centre - middle(focus);
@@ -286,7 +291,7 @@
 		const speed = drift.getVelocity() + push;
 		driftRun?.stop();
 		// while the block travels, the lines it passes are shown (the mask still frames them)
-		region.classList.toggle('travelling', Math.abs(from) > TRAVELLED);
+		region.classList.toggle('travelling', lyricMode !== 'single' && Math.abs(from) > TRAVELLED);
 		drift.set(from);
 		driftRun = animate(drift, 0, { ...spring, velocity: speed });
 	}
@@ -299,15 +304,18 @@
 		fit(els);
 		const { S, anchor, follow, tail } = layout(els, index, view, browsing);
 		const focus = Math.max(index, 0);
-		const shown = (i: number) => i >= focus - AROUND && i <= focus + AROUND;
+		const shown = (i: number) => {
+			const around = lyricMode === 'single' ? 0 : 1; // lines shown each side of the active one
+			return Math.abs(i - focus) <= around;
+		};
 		// read everything first, then write, so the browser lays out once
 		const tops = els.map((el) => el.offsetTop);
 		const heights = els.map((el) => el.offsetHeight);
 
 		// for zoom to scale around: the screen's centre, or the bottom of the kept lines
-		drawnAt = place === 'middle' ? window.innerHeight / 2 - stage.offsetTop : anchor - tail + follow;
+		drawnAt = place === 'middle' && lyricMode !== 'single' ? window.innerHeight / 2 - stage.offsetTop : anchor - tail + follow;
 		feather(tops, heights, index, follow, anchor, tail);
-		const relaid = !same(tops, lastTops) || view !== lastView || place !== lastPlace;
+		const relaid = !same(tops, lastTops) || view !== lastView || place !== lastPlace || lyricMode !== lastMode;
 		let regionTop = Infinity;
 		let regionBottom = -Infinity;
 		const moved = S !== lastS;
@@ -325,7 +333,7 @@
 							: forward >= 1 && forward <= STEP_MAX && Math.abs(S - lastS) < view * 0.9
 								? 'step'
 								: 'seek'
-		const still = calm();
+		const still = calm() || document.hidden || performance.now() < quietUntil;
 		const now = performance.now();
 		const jump = !still && (mode === 'browse' || mode === 'release' || mode === 'seek');
 
@@ -342,6 +350,7 @@
 				if (y.isAnimating() && i !== lastIndex) gaps.set(i, y.get() - leadY);
 			});
 			from = leadY + drift.get() - S;
+			if (lyricMode === 'single') from = Math.max(-SINGLE_REACH, Math.min(SINGLE_REACH, from));
 		}
 
 		// on first show the lines arrive one after another, from the previous line down
@@ -408,6 +417,7 @@
 		lastTops = tops;
 		lastBrowsing = browsing !== null;
 		lastPlace = place;
+		lastMode = lyricMode;
 	}
 
 	$effect(() => {
@@ -417,6 +427,7 @@
 		void showRoma;
 		void showTr;
 		void place;
+		void lyricMode;
 		const index = active;
 		const browsing = manual;
 		if (!ready) return;
@@ -517,7 +528,7 @@
 	$effect(() => {
 		const { frames, duration, times, ease } = WAVES[lyricAnimation];
 		const row = rows()[current];
-		if (!row || calm()) return;
+		if (!row || calm() || document.hidden) return;
 		[...waves.keys()].forEach(settle); // the previous line's, and this one's if it is activated again within its own wave
 		const again = played.get(row);
 		if (again && again.kind === lyricAnimation && performance.now() - again.at < REPLAY_MS) return;
@@ -579,6 +590,19 @@
 		return { duration: 320 };
 	}
 
+	// ── hidden tab ──────────────────────────────────────────────────────────
+	// A hidden tab freezes animation frames while lines keep changing, and whatever
+	// queued up would all play at once on return. Drop it and place everything.
+	let quietUntil = 0;
+	function visibility() {
+		if (!document.hidden) quietUntil = performance.now() + QUIET;
+		driftRun?.stop();
+		drift.jump(0);
+		region.classList.remove('travelling', 'entering');
+		[...waves.keys()].forEach(settle);
+		rows().forEach((el) => rowOf(el).y.jump(lastS));
+	}
+
 	// ── browsing ────────────────────────────────────────────────────────────
 	function release() {
 		clearTimeout(timer);
@@ -587,10 +611,12 @@
 
 	$effect(() => {
 		void place;
+		void lyricMode;
 		untrack(release);
 	});
 	$effect(() => {
 		void place;
+		void lyricMode;
 		if (calm()) return;
 		stage.style.opacity = '0'; // before the next paint, so the re-placed lines are never seen
 		animate(stage, { opacity: [0, 1] }, { duration: 0.5 });
@@ -598,7 +624,7 @@
 
 	function scrollLines(delta: number) {
 		const els = rows();
-		if (!els.length) return;
+		if (!els.length || lyricMode === 'single') return;
 		const { follow, floor, ceil } = layout(els, active, stage.clientHeight, null);
 		manual = Math.max(floor, Math.min(ceil, (manual ?? follow) - delta));
 		rest();
@@ -635,12 +661,14 @@
 
 {#snippet chunk(part: Part, i: number, lit: boolean, count: number, romanized: boolean)}<span class="word" class:unsung={i === voice && elapsedMs < part.t} class:note={isNote(part.text)} class:loose={LOOSE.test(part.text)} data-delay={delay(part.k, count, romanized ? 80 + ROW : 80)}>{part.text}{#if lit}<span class="glow" aria-hidden="true">{part.text}</span>{/if}</span>{/snippet}
 
+<svelte:document onvisibilitychange={visibility} />
 <svelte:window onpointermove={pointermove} onpointerup={pointerend} onpointercancel={pointerend} />
 
 <main
 	class="lyric-container"
 	bind:this={stage}
 	class:settled
+	class:single={lyricMode === 'single'}
 	style:width={`${width}%`}
 	onpointerdown={pointerdown}
 >

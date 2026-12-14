@@ -143,6 +143,10 @@ body {
 /* during a seek, show the lines scrolling past, unblurred (cheaper to paint) */
 .lyric-region.travelling .line:not([data-look='active']) { filter: blur(0px) brightness(var(--line-inactive-brightness)); }
 .lyric-region.travelling .line[data-look='far'] { opacity: var(--line-inactive-opacity); transition-duration: 0.15s; }
+/* single mode shows one line resting on the bottom edge: no mask or clipping, so nothing
+   under it (descenders, glow, text background) is cut. The new line starts fading in once it has risen a bit. */
+.lyric-container.single { overflow: visible; mask-image: none; }
+.single .line[data-look='active'] { transition-delay: 0.1s; }
 .lyric-region.entering .line { transition-duration: 1.8s; transition-delay: var(--enter-delay, 0s); }
 @media (prefers-reduced-motion: reduce) { .lyric-region .line { transition: none; } }
 

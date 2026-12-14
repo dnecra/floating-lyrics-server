@@ -58,6 +58,7 @@
 		settings.width;
 		settings.fontSize;
 		settings.karaoke;
+		settings.lyricMode;
 		settings.lyricAnimation;
 		untrack(() => settings.scheduleSave());
 	});
@@ -93,6 +94,7 @@
 				{showTr}
 				karaoke={settings.karaoke}
 				lyricAnimation={settings.lyricAnimation}
+				lyricMode={settings.lyricMode}
 				elapsed={server.elapsed}
 				zoom={settings.zoom}
 				place={settings.position}
@@ -109,6 +111,7 @@
 			{hasWords}
 			bind:karaoke={settings.karaoke}
 			bind:lyricAnimation={settings.lyricAnimation}
+			bind:lyricMode={settings.lyricMode}
 			bind:romanizationMode={settings.romanizationMode}
 			bind:fontWeightPreset={settings.fontWeightPreset}
 			bind:backgroundPreset={settings.backgroundPreset}

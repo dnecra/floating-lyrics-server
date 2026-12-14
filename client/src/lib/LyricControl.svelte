@@ -3,7 +3,7 @@
 	import { onMount } from 'svelte';
 	import { clampWidth as limitWidth, WIDTH_DEFAULT, WIDTH_MAX, WIDTH_MIN } from './lyric-limits';
 	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, LYRIC_ANIMATIONS, nextInCycle, ROMANIZATION_MODES } from './settings.svelte';
-	import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode } from './types';
+	import type { LyricMode, LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode } from './types';
 
 	type Props = {
 		romanizationMode?: RomanizationMode;
@@ -18,6 +18,7 @@
 		hasWords?: boolean;
 		karaoke?: boolean;
 		lyricAnimation?: LyricAnimation;
+		lyricMode?: LyricMode;
 	};
 
 	let {
@@ -31,7 +32,8 @@
 		hasSubs = false,
 		hasWords = false,
 		karaoke = $bindable(true),
-		lyricAnimation = $bindable<LyricAnimation>('bounce')
+		lyricAnimation = $bindable<LyricAnimation>('bounce'),
+		lyricMode = $bindable<LyricMode>('scroll')
 	}: Props = $props();
 
 	// Width is a percentage of the stage. The font size limits follow it (see lyric-limits.ts).
@@ -257,6 +259,13 @@
 					<rect x={place === 'left' ? 3.3 : place === 'right' ? 8.7 : 6} y="5" width="4" height="6" rx="1" fill="currentColor" />
 				</svg>
 				<span class="label">Position · {place}</span>
+			</button>
+
+			<button class="ctl-item" type="button" onclick={() => (lyricMode = lyricMode === 'scroll' ? 'single' : 'scroll')} aria-label={`Lyric mode: ${lyricMode}`}>
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+					<path d={lyricMode === 'single' ? 'M3 8h10' : 'M4.5 4h7M3 8h10M4.5 12h7'} />
+				</svg>
+				<span class="label">Mode · {lyricMode}</span>
 			</button>
 
 			<button class="ctl-item" type="button" onclick={() => (lyricAnimation = nextInCycle(LYRIC_ANIMATIONS, lyricAnimation))} aria-label={`Animation: ${lyricAnimation}`}>

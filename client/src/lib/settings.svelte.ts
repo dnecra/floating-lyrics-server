@@ -10,7 +10,7 @@ import {
 	WIDTH_DEFAULT
 } from './lyric-limits';
 import { readStoredJson, writeStoredJson } from './storage';
-import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode } from './types';
+import type { LyricMode, LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode } from './types';
 
 /**
  * Scroller settings, persisted under their own key. The full player and the
@@ -50,6 +50,7 @@ type SavedSettings = {
 	fontSize?: number;
 	karaoke?: boolean;
 	lyricAnimation?: LyricAnimation;
+	lyricMode?: LyricMode;
 };
 
 export function nextInCycle<T>(list: T[], value: T): T {
@@ -71,6 +72,7 @@ class ScrollerSettings {
 	fontSize = $state(FONT_SIZE_DEFAULT);
 	karaoke = $state(true);
 	lyricAnimation = $state<LyricAnimation>('bounce');
+	lyricMode = $state<LyricMode>('scroll');
 
 	/** What the current width allows, px. Moves continuously with `width`. */
 	fontBounds = $derived(fontBoundsForWidth(this.width));
@@ -110,6 +112,7 @@ class ScrollerSettings {
 			this.position = saved.position;
 		}
 		if (typeof saved.karaoke === 'boolean') this.karaoke = saved.karaoke;
+		if (saved.lyricMode === 'scroll' || saved.lyricMode === 'single') this.lyricMode = saved.lyricMode;
 		if (LYRIC_ANIMATIONS.includes(saved.lyricAnimation as LyricAnimation)) {
 			this.lyricAnimation = saved.lyricAnimation as LyricAnimation;
 		}
@@ -131,7 +134,8 @@ class ScrollerSettings {
 			width: this.width,
 			fontSize: this.fontSize,
 			karaoke: this.karaoke,
-			lyricAnimation: this.lyricAnimation
+			lyricAnimation: this.lyricAnimation,
+			lyricMode: this.lyricMode
 		};
 		writeStoredJson(STORAGE_KEY, snapshot);
 	}

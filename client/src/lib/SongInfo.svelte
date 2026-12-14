@@ -17,20 +17,20 @@
 	let shown = $state.raw({ title: '', artist: '', cover: '' });
 	let transition = $state<'idle' | 'out' | 'in'>('idle');
 	let initialized = false;
+	const latest = () => ({ title, artist, cover });
 	$effect(() => {
 		songId; // Re-run only when the server identifies a different song.
-		const next = untrack(() => ({ title, artist, cover }));
-
 		if (!initialized) {
 			initialized = true;
-			shown = next;
+			shown = untrack(latest);
 			return;
 		}
 
+		failed = '';
 		transition = 'out';
 		let finishTimer: ReturnType<typeof setTimeout>;
 		const swapTimer = setTimeout(() => {
-			shown = next;
+			shown = latest(); // read at swap time, not when the song changed
 			transition = 'in';
 			finishTimer = setTimeout(() => { transition = 'idle'; }, 500);
 		}, 500);
@@ -39,6 +39,14 @@
 			clearTimeout(swapTimer);
 			clearTimeout(finishTimer);
 		};
+	});
+
+	// The cover (or title) can arrive or be corrected after the song ID changed.
+	$effect(() => {
+		const next = latest();
+		untrack(() => {
+			if (transition !== 'out') shown = next;
+		});
 	});
 
 	// scrolls the text back and forth, only when it doesn't fit on its one line
@@ -71,6 +79,8 @@
 		<div class="card">
 			<div class="album-cover">
 				{#if shown.cover && shown.cover !== failed}
+					<!-- a new element per cover, so the old picture never lingers while the next loads -->
+					{#key shown.cover}
 					<img
 						src={shown.cover}
 						alt=""
@@ -79,6 +89,7 @@
 							server.log('cover failed to load');
 						}}
 					/>
+					{/key}
 				{:else}
 					<span aria-hidden="true">♪</span>
 				{/if}
