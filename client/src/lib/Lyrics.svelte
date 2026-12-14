@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { animate, motionValue, type AnimationPlaybackControls } from 'motion';
+	import { animate, motionValue, type AnimationPlaybackControls, type MotionValue } from 'motion';
 	import { onMount, untrack } from 'svelte';
 	import type { LyricAnimation, Line, Place, TimedWord } from './types';
 	import { words } from './words';
@@ -61,7 +61,8 @@
 	const ENTER_TIME = 1.8; // seconds
 	const ENTER_STAGGER = 0.09; // seconds between lines
 	const STEP_MAX = 2; // forward steps up to this many lines still get the ripple
-	const REACH = 1.5; // a jump visibly travels at most this many window heights; further ones cross-fade
+	const SPAN = 4; // lines this close to the active one get their own spring and layer
+	const TRAVELLED = 32; // px left of a jump when far lines hide again
 
 	const AROUND = 1; // lines kept visible before and after the active one
 
@@ -98,20 +99,10 @@
 	const ROW = 240;
 	const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-	// Visual states for a line. Keep in sync with the line tokens in app.css.
-	const LOOK = {
-		active: { opacity: 1, blur: 0, brightness: 1 },
-		inactive: { opacity: 0.72, blur: 2, brightness: 0.8 },
-		browsing: { opacity: 0.55, blur: 0, brightness: 0.9 },
-		hidden: { opacity: 0, blur: 0, brightness: 0.8 } // a line the lyric mode doesn't keep
-	};
-
+	// One spring value per line is the only thing that ever writes its position.
 	type Row = {
-		near?: boolean; // currently on or close to the screen
-		at: number; // the offset this line was last sent to
-		look: string; // which look it last animated to
-		go?: AnimationPlaybackControls; // its running move, if any
-		start: number; // when that move begins (after its ripple delay)
+		y: MotionValue<number>;
+		start: number; // when its move begins (after its ripple delay)
 	};
 
 	let stage: HTMLElement;
@@ -192,7 +183,10 @@
 	});
 
 	onMount(() => {
-		const stopDrift = drift.on('change', (v) => (region.style.translate = v ? `0 ${v}px` : ''));
+		const stopDrift = drift.on('change', (v) => {
+			region.style.translate = v ? `0 ${v}px` : '';
+			if (Math.abs(v) < TRAVELLED) region.classList.remove('travelling');
+		});
 		const stopFade = fade.on('change', (v) => (region.style.opacity = v >= 1 ? '' : String(v)));
 		return () => {
 			stopDrift();
@@ -203,8 +197,7 @@
 	});
 
 	const same = (a: number[], b: number[]) => a.length === b.length && a.every((v, i) => Math.abs(v - b[i]) < 0.5);
-	const currentY = (el: HTMLElement) => new DOMMatrixReadOnly(getComputedStyle(el).transform).m42;
-
+	
 	// Where the lines belong for this moment. `S` is the offset every line is moved by.
 	// Left and right rest on the bottom edge: the line after the active one sits at the bottom
 	// of the page. The middle position centres the active line on the screen instead. The bottom
@@ -270,48 +263,32 @@
 		for (const [row, next] of found) row.style.setProperty('--fit', String(next));
 	}
 
-	// Put a line at `S` right now. The inline write lands in this very frame and is all an
-	// idle line needs (cheap for the many lines far off screen; later glides start from
-	// `row.at` explicitly). A line that is mid-glide is replaced through Motion instead.
-	function snap(el: HTMLElement, row: Row, S: number) {
-		if (row.go) {
-			// stop the running glide right now: waiting for a zero-length one to take over leaves
-			// this line a frame behind the others
-			row.go.stop();
-			row.go = undefined;
-			el.style.transform = `translateY(${S}px)`;
-			animate(el, { y: S }, { duration: 0 });
-		} else if (row.at !== S) {
-			el.style.transform = `translateY(${S}px)`;
+	function rowOf(el: HTMLElement): Row {
+		let row = runs.get(el);
+		if (!row) {
+			const y = motionValue(lastS);
+			y.on('change', (v) => (el.style.transform = `translateY(${v}px)`));
+			el.style.transform = `translateY(${lastS}px)`;
+			runs.set(el, (row = { y, start: 0 }));
 		}
-		row.at = S;
+		return row;
 	}
 
-	function glide(el: HTMLElement, row: Row, from: number | null, S: number, spring: object, wait = 0) {
-		const go = animate(el, { y: from === null ? S : [from, S] }, { ...spring, delay: wait });
-		row.go = go;
+	// retargeting a running value keeps its velocity
+	function glide(row: Row, S: number, spring: object, wait = 0) {
 		row.start = performance.now() + wait * 1000;
-		row.at = S;
-		go.finished.then(
-			() => row.go === go && (row.go = undefined),
-			() => {}
-		);
+		animate(row.y, S, { ...spring, delay: wait });
 	}
 
 	// Displace the whole block by `from` px and let one spring bring it home. The spring
 	// carries on with the speed the block already had, so back-to-back jumps stay fluid.
-	function carry(from: number, spring: object) {
-		const speed = drift.getVelocity();
+	function carry(from: number, spring: object, push: number) {
+		const speed = drift.getVelocity() + push;
 		driftRun?.stop();
+		// while the block travels, the lines it passes are shown (the mask still frames them)
+		region.classList.toggle('travelling', Math.abs(from) > TRAVELLED);
 		drift.set(from);
 		driftRun = animate(drift, 0, { ...spring, velocity: speed });
-	}
-
-	// A jump too far to scroll through: the new lines slide in over a short dip instead.
-	function dip() {
-		fadeRun?.stop();
-		fade.set(Math.min(fade.get(), 0.3));
-		fadeRun = animate(fade, 1, { duration: 0.4, ease: 'easeOut' });
 	}
 
 	function run(index: number, browsing: number | null) {
@@ -354,77 +331,55 @@
 
 		// ── a jump: place every line at the new offset, and let the block catch up ──
 		let from = drift.get();
-		let leadY = lastS;
-		const flying = new Map<number, number>(); // lines still mid-glide: where they are right now
-		let apart = 0;
+		let push = 0; // speed the lead line already had
+		const gaps = new Map<number, number>(); // lines still mid-glide: how far they are from the lead line
 		if (jump) {
-			const lead = els[lastIndex];
-			const leadRow = lead && runs.get(lead);
-			// where the lines seem to be at this very moment, and where the lead line is
-			if (leadRow?.go) leadY = currentY(lead);
+			const lead = els[lastIndex] && rowOf(els[lastIndex]);
+			const leadY = lead ? lead.y.get() : lastS;
+			push = lead?.y.getVelocity() ?? 0;
 			els.forEach((el, i) => {
-				const row = runs.get(el);
-				if (row?.go && i !== lastIndex) flying.set(i, currentY(el));
+				const { y } = rowOf(el);
+				if (y.isAnimating() && i !== lastIndex) gaps.set(i, y.get() - leadY);
 			});
 			from = leadY + drift.get() - S;
-			apart = Math.abs(from);
-			const reach = view * REACH;
-			if (apart > reach) from = Math.sign(from) * reach;
 		}
-		// lines the block can pass over while it travels count as near, so none is hidden mid-way
-		const lo = Math.min(0, from, drift.get());
-		const hi = Math.max(0, from, drift.get());
 
 		// on first show the lines arrive one after another, from the previous line down
 		const entering = (i: number) => ENTER_DELAY + ENTER_STAGGER * Math.min(Math.max(i - focus + 1, 0), 3);
+		if (mode === 'enter' && !still) {
+			region.classList.add('entering');
+			setTimeout(() => region.classList.remove('entering'), (ENTER_DELAY + ENTER_STAGGER * 3 + ENTER_TIME) * 1000);
+		}
 
+		// every line is drawn and placed on every move, so none can be left at a stale offset
 		for (let i = 0; i < els.length; i++) {
 			const el = els[i];
-			let row = runs.get(el);
-			if (!row) runs.set(el, (row = { at: NaN, look: '', start: 0 }));
+			const row = rowOf(el);
 			const h = heights[i];
-			const seen = (y: number) => y + hi + h > -view && y + lo < view * 2; // on screen, or close to it
-			const near = seen(tops[i] + S) || (entered && !jump && seen(tops[i] + lastS));
-
-			// Lines near the screen keep their own layer, so a step only moves it and never
-			// re-draws it. It changes only as a line crosses the margin, far from view.
-			if (row.near !== near) {
-				row.near = near;
-				el.classList.toggle('near', near);
-			}
+			const near = Math.abs(i - focus) <= SPAN || Math.abs(i - lastIndex) <= SPAN;
+			el.classList.toggle('near', near);
 
 			// position
 			if (mode === 'none') {
 				// nothing moved
-			} else if (still || mode === 'snap' || (mode === 'enter' && !near)) {
-				snap(el, row, S);
+			} else if (still || mode === 'snap' || !near) {
+				row.y.jump(S); // far lines are invisible: no spring needed
 			} else if (jump) {
-				// every line goes to the new offset together; the block's own displacement does the travelling.
-				// A line that was still mid-glide keeps the gap it had to the lead line, then settles.
-				const y = flying.get(i);
-				const gap = y === undefined ? 0 : y - leadY;
-				if (near && Math.abs(gap) > 0.5) glide(el, row, S + gap, S, SPRING.browse);
-				else snap(el, row, S);
-			} else if (!near) {
-				// far from the screen: leave it alone, it is placed when it comes near
+				// lines move together; one that was mid-glide keeps its gap, then settles
+				const gap = gaps.get(i) ?? 0;
+				row.y.jump(S + gap);
+				if (Math.abs(gap) > 0.5) glide(row, S, SPRING.browse);
 			} else if (mode === 'enter') {
-				glide(el, row, S + ENTER, S, { duration: ENTER_TIME, ease: ENTER_EASE }, entering(i));
-			} else if (row.at !== S || row.go) {
-				const moving = !!row.go && now >= row.start;
-				// the ripple: a line that is already moving just retargets, so a fast
-				// song never makes a line stop and wait again
+				row.y.jump(S + ENTER);
+				glide(row, S, { duration: ENTER_TIME, ease: ENTER_EASE }, entering(i));
+			} else {
+				// the ripple: a line already moving just retargets, so it never stops and waits again
+				const moving = row.y.isAnimating() && now >= row.start;
 				const wait = mode === 'step' && !moving ? RIPPLE * Math.min(Math.max(i - index, 0), RIPPLE_ROWS) : 0;
-				// a moving line carries its velocity; a resting one starts from where it sits,
-				// and a line that was left behind off screen joins in from where the block was
-				let start: number | null = null;
-				if (!row.go) {
-					start = row.at === lastS ? row.at : lastS;
-					if (start !== row.at) el.style.transform = `translateY(${start}px)`;
-				}
-				glide(el, row, start, S, SPRING.follow, wait);
+				glide(row, S, SPRING.follow, wait);
 			}
 
-			// look: only animate when it actually changes
+			// look: app.css does the fading
 			// a line that would hang over the edge of the box fades out whole, so none is ever cut
 			const whole = tops[i] + S >= -4 && tops[i] + h + S <= view + 4;
 			if (shown(i)) {
@@ -432,18 +387,8 @@
 				regionTop = Math.min(regionTop, rest);
 				regionBottom = Math.max(regionBottom, rest + h);
 			}
-			const key = browsing !== null ? (near ? 'browsing' : 'hidden') : i === index ? 'active' : !shown(i) || !whole ? 'hidden' : near ? 'inactive' : 'far';
-			if (row.look !== key) {
-				const look = key === 'far' ? LOOK.inactive : LOOK[key];
-				const blur = key === 'inactive' ? look.blur : 0;
-				const instant = still || (!near && mode === 'enter');
-				animate(
-					el,
-					{ opacity: look.opacity, filter: `blur(${blur}px) brightness(${look.brightness})` },
-					instant ? { duration: 0 } : mode === 'enter' ? { duration: ENTER_TIME, delay: entering(i), ease: 'easeOut' } : { opacity: { duration: key === 'hidden' ? 0.35 : 0.6 }, filter: { duration: key === 'active' ? 0.25 : 0.6 } }
-				);
-				row.look = key;
-			}
+			if (mode === 'enter') el.style.setProperty('--enter-delay', `${entering(i)}s`);
+			el.dataset.look = browsing !== null ? 'browsing' : i === index ? 'active' : shown(i) && whole ? 'near' : 'far';
 		}
 
 		// where the lyrics rest, in the stage's coordinates: LyricControl uses it as the hover area
@@ -451,8 +396,7 @@
 		region.dataset.bottom = String(Math.min(view, regionBottom));
 
 		if (jump) {
-			carry(from, mode === 'browse' ? SPRING.browse : mode === 'release' ? SPRING.follow : SPRING.seek);
-			if (apart > view * REACH) dip();
+			carry(from, mode === 'browse' ? SPRING.browse : mode === 'release' ? SPRING.follow : SPRING.seek, push);
 		}
 
 		entered = true;

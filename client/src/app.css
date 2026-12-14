@@ -82,7 +82,8 @@ body {
 }
 .window[data-pos='left'] :is(.lyric-container, .width-guide) { justify-self: start; }
 .window[data-pos='right'] :is(.lyric-container, .width-guide) { justify-self: end; }
-.lyric-container { touch-action: none; }
+/* lines never paint above or below the column; sideways stays open so glows are not cut */
+.lyric-container { touch-action: none; overflow-x: visible; overflow-y: clip; }
 .window > .width-guide { align-self: end; height: 72vh; max-height: 100%; }
 
 /* feathered top and bottom around the three lines (positions set by Lyrics.svelte) */
@@ -124,11 +125,26 @@ body {
 	line-height: var(--lyric-leading);
 }
 
-/* only lines around the screen get a layer; Lyrics.svelte toggles .near as lines cross the margin */
+/* every line is painted; only those around the active one get their own layer */
 .line.near { will-change: transform; }
-/* more than a screen away: keep its place in the layout, but don't paint it */
-.line:not(.near) { visibility: hidden; }
-.line { display: flex; flex-direction: column; gap: var(--subline-gap); }
+.line {
+	display: flex; flex-direction: column; gap: var(--subline-gap);
+	filter: blur(var(--line-inactive-blur)) brightness(var(--line-inactive-brightness));
+	transition: opacity 0.45s ease, filter 0.45s ease;
+}
+/* Lyrics.svelte sets data-look; 'far' lines keep the opacity: 0 above */
+.line[data-look='near'] { opacity: var(--line-inactive-opacity); }
+.line[data-look='active'] {
+	opacity: var(--line-active-opacity);
+	filter: blur(0px) brightness(var(--line-active-brightness));
+	transition-duration: 0.6s, 0.25s;
+}
+.line[data-look='browsing'] { opacity: var(--line-browsing-opacity); filter: blur(0px) brightness(0.9); }
+/* during a seek, show the lines scrolling past, unblurred (cheaper to paint) */
+.lyric-region.travelling .line:not([data-look='active']) { filter: blur(0px) brightness(var(--line-inactive-brightness)); }
+.lyric-region.travelling .line[data-look='far'] { opacity: var(--line-inactive-opacity); transition-duration: 0.15s; }
+.lyric-region.entering .line { transition-duration: 1.8s; transition-delay: var(--enter-delay, 0s); }
+@media (prefers-reduced-motion: reduce) { .lyric-region .line { transition: none; } }
 
 .text { font-size: calc(1em * var(--fit, 1)); font-weight: inherit; line-height: inherit; text-wrap: balance; }
 

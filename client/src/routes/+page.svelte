@@ -44,21 +44,6 @@
 
 	const desktop = new MediaQuery('min-width: 768px');
 
-	// Song change, like the ambient background: the old lyrics stay until the new ones are
-	// ready, then the two cross-fade. A slow fetch only holds them for HOLD_MS.
-	const HOLD_MS = 1200;
-	let deck = $state(untrack(() => server.songId));
-	$effect.pre(() => {
-		const id = server.songId;
-		if (id === untrack(() => deck)) return;
-		if (server.lyricsState !== 'loading') {
-			deck = id;
-			return;
-		}
-		const timer = setTimeout(() => (deck = id), HOLD_MS);
-		return () => clearTimeout(timer);
-	});
-
 	const hasSubs = $derived(lines.some((line) => line.roma || line.tr));
 
 	const hasWords = $derived(lines.some((line) => line.words?.length));
@@ -94,9 +79,10 @@
 >
 	<DebugPanel />
 
-	<!-- an each, not a key block: a deck on its way out keeps its own id -->
-	{#each [deck] as id (id)}
-		<div class="deck" out:fade={{ duration: 480, easing: (t) => t * (2 - t) }}> 
+	<!-- keyed by song, so the old lyrics fade out the moment the song changes, together with the song info.
+	     An each, not a key block: a deck on its way out keeps its own id -->
+	{#each [server.songId] as id (id)}
+		<div class="deck" out:fade={{ duration: 500, easing: (t) => t * (2 - t) }}> 
 			<LyricDeck
 				live={id === server.songId}
 				desktop={desktop.current}
