@@ -2,12 +2,13 @@
 	import { animate, stagger } from 'motion';
 	import { onMount } from 'svelte';
 	import { clampWidth as limitWidth, WIDTH_DEFAULT, WIDTH_MAX, WIDTH_MIN } from './lyric-limits';
-	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, LYRIC_ANIMATIONS, nextInCycle, ROMANIZATION_MODES } from './settings.svelte';
-	import type { LyricMode, LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode } from './types';
+	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, nextInCycle, ROMANIZATION_MODES, LYRIC_FONTS, FONT_FAMILY_NAMES } from './settings.svelte';
+	import type { LyricMode, LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode, LyricFont } from './types';
 
 	type Props = {
 		romanizationMode?: RomanizationMode;
 		fontWeightPreset?: FontWeightPreset;
+		fontFamily?: LyricFont;
 		backgroundPreset?: BackgroundPreset;
 		place?: Place;
 		colorTheme?: ColorTheme;
@@ -24,6 +25,7 @@
 	let {
 		romanizationMode = $bindable<RomanizationMode>('both'),
 		fontWeightPreset = $bindable<FontWeightPreset>('bold'),
+		fontFamily = $bindable<LyricFont>('inter-tight'),
 		backgroundPreset = $bindable<BackgroundPreset>('solid'),
 		colorTheme = $bindable<ColorTheme>('dynamic'),
 		place = $bindable<Place>('middle'),
@@ -268,17 +270,22 @@
 				<span class="label">Mode · {lyricMode}</span>
 			</button>
 
-			<button class="ctl-item" type="button" onclick={() => (lyricAnimation = nextInCycle(LYRIC_ANIMATIONS, lyricAnimation))} aria-label={`Animation: ${lyricAnimation}`}>
-				<span class="glyph" aria-hidden="true">✦</span>
-				<span class="label">Animation · {lyricAnimation}</span>
+			<button class="ctl-item" type="button" onclick={() => (lyricAnimation = lyricAnimation === 'bounce' ? 'none' : 'bounce')} aria-label={`Bounce: ${lyricAnimation === 'bounce' ? 'on' : 'off'}`} aria-pressed={lyricAnimation === 'bounce'}>
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+					<path d="M2 12.8h12" opacity=".65" />
+					<path d="M3.2 9.2c1.1-3.7 2.3-5.5 4.2-5.5s3.1 1.8 4.2 5.5" />
+					<circle cx="7.4" cy="10.1" r="1.8" fill="currentColor" stroke="none" />
+				</svg>
+				<span class="label">Bounce · {lyricAnimation === 'bounce' ? 'on' : 'off'}</span>
 			</button>
 
-			<button class="ctl-item" class:on={karaoke && hasWords} type="button" disabled={!hasWords} onclick={() => (karaoke = !karaoke)} aria-pressed={karaoke && hasWords} aria-label="Karaoke word sync">
-				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round">
-					<rect x="5.75" y="1.6" width="4.5" height="8.2" rx="2.25" />
-					<path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2.2" />
+			<button class="ctl-item" class:on={karaoke && hasWords} type="button" disabled={!hasWords} onclick={() => (karaoke = !karaoke)} aria-pressed={karaoke && hasWords} aria-label="Word Sync">
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+					<path d="M2 3.2h4.1M2 6.1h2.2M9.9 3.2H14M11.8 6.1H14M2 12.8h3.2M10.8 12.8H14" opacity=".7" />
+					<rect x="5.5" y="5.1" width="5" height="5.8" rx="1.5" fill="currentColor" fill-opacity=".18" />
+					<path d="M8 6.2v3.6M6.7 8h2.6" />
 				</svg>
-				<span class="label">Karaoke · {!hasWords ? 'unavailable' : karaoke ? 'on' : 'off'}</span>
+				<span class="label">Word Sync · {!hasWords ? 'unavailable' : karaoke ? 'on' : 'off'}</span>
 			</button>
 
 			<button
@@ -288,10 +295,25 @@
 				type="button"
 				onclick={() => (romanizationMode = nextInCycle(ROMANIZATION_MODES, romanizationMode))}
 				aria-pressed={romanizationMode !== 'off'}
-				aria-label="Subtitle mode"
+				aria-label="Translation mode"
+			>
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+					<path d="M1.8 3.1h7.4v6.1H5.1l-2.1 1.5V9.2H1.8z" />
+					<path d="M4 5.1h3M5.5 4.6c0 1.4-.7 2.5-1.7 3.2M4.5 6.5c.5.7 1.1 1.1 1.8 1.4" />
+					<path d="M8.7 7.4h5.5v5.1h-2.1l-1.7 1.4v-1.4H8.7z" />
+					<path d="m10.2 11 1.2-2.2 1.2 2.2m-1.8-.8h1.2" />
+				</svg>
+				<span class="label">Translation · {hasSubs ? romanizationMode : 'unavailable'}</span>
+			</button>
+
+			<button
+				class="ctl-item"
+				type="button"
+				onclick={() => (fontFamily = nextInCycle(LYRIC_FONTS, fontFamily))}
+				aria-label={`Font: ${FONT_FAMILY_NAMES[fontFamily]}`}
 			>
 				<span class="glyph" aria-hidden="true">Aa</span>
-				<span class="label">Subtitles · {hasSubs ? romanizationMode : 'unavailable'}</span>
+				<span class="label">Font · {FONT_FAMILY_NAMES[fontFamily]}</span>
 			</button>
 
 			<button

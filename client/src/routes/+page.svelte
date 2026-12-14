@@ -38,9 +38,11 @@
 	);
 	const colors = $derived(themeColors(settings.colorTheme, server.coverSeed));
 	const weight = $derived(FONT_WEIGHTS[settings.fontWeightPreset]);
+	const fontCssFamily = $derived(settings.fontFamily === 'geist-mono' ? '\'Geist Mono\', monospace' : '\'Inter Tight Variable\', sans-serif');
 	// The controls and the song info share one slot at the bottom: while the
 	// controls are up, the song info steps aside.
 	let controlsOpen = $state(false);
+	let songInfoReady = $state(false);
 
 	const desktop = new MediaQuery('min-width: 768px');
 
@@ -52,6 +54,7 @@
 	$effect(() => {
 		settings.romanizationMode;
 		settings.fontWeightPreset;
+		settings.fontFamily;
 		settings.backgroundPreset;
 		settings.position;
 		settings.colorTheme;
@@ -64,7 +67,7 @@
 	});
 </script>
 
-<svelte:head><title>Lyric scroller</title></svelte:head>
+<svelte:head><title>Floating Lyrics</title></svelte:head>
 
 <AmbientBg color={colors.bg} accent={colors.ink} />
 
@@ -73,6 +76,7 @@
 	data-pos={settings.position}
 	data-bg={settings.backgroundPreset}
 	style:--z={settings.zoom}
+	style:--lyric-font={fontCssFamily}
 	style:--line-weight={weight.main}
 	style:--line-translation-weight={weight.translation}
 	style:--ink={colors.ink}
@@ -86,6 +90,7 @@
 		<div class="deck" out:fade={{ duration: 500, easing: (t) => t * (2 - t) }}> 
 			<LyricDeck
 				live={id === server.songId}
+				songInfoReady={songInfoReady}
 				desktop={desktop.current}
 				{lines}
 				{active}
@@ -103,7 +108,7 @@
 		</div>
 	{/each}
 
-		<SongInfo place={settings.position} away={controlsOpen} songId={server.songId} />
+		<SongInfo bind:ready={songInfoReady} place={settings.position} away={controlsOpen} songId={server.songId} />
 
 		<LyricControl
 			bind:visible={controlsOpen}
@@ -114,6 +119,7 @@
 			bind:lyricMode={settings.lyricMode}
 			bind:romanizationMode={settings.romanizationMode}
 			bind:fontWeightPreset={settings.fontWeightPreset}
+			bind:fontFamily={settings.fontFamily}
 			bind:backgroundPreset={settings.backgroundPreset}
 			bind:place={settings.position}
 			bind:colorTheme={settings.colorTheme}

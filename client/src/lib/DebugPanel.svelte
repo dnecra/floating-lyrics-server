@@ -1,11 +1,18 @@
 <script lang="ts">
+	declare global {
+		interface Window {
+			setDebugPillVisible?: (visible?: boolean) => boolean;
+		}
+	}
 	import { onMount } from 'svelte';
 	import { server } from './connection.svelte.ts';
 	import { settings } from './settings.svelte.ts';
 	import { readStoredJson, writeStoredJson } from './storage';
 
 	const KEY = 'lyricScrollerDebug';
+	const PILL_KEY = 'lyricScrollerDebugPillVisible';
 	let open = $state(readStoredJson(KEY) === true);
+	let pillVisible = $state(readStoredJson(PILL_KEY) === true);
 	let now = $state(Date.now());
 	let copied = $state('Copy report');
 
@@ -18,7 +25,17 @@
 	}
 	onMount(() => {
 		const timer = setInterval(() => (now = Date.now()), 500);
-		return () => clearInterval(timer);
+		// Expose a small developer-console switch so the status pill can be hidden
+		// without removing access to the debug panel permanently.
+		window.setDebugPillVisible = (visible?: boolean) => {
+			pillVisible = visible ?? !pillVisible;
+			writeStoredJson(PILL_KEY, pillVisible);
+			return pillVisible;
+		};
+		return () => {
+			clearInterval(timer);
+			delete window.setDebugPillVisible;
+		};
 	});
 
 	const ms = (value: number | null | undefined) => (value == null ? '-' : `${Math.round(value)} ms`);
@@ -139,10 +156,12 @@
 <svelte:window onkeydown={keydown} />
 
 <div class="debug" data-debug data-status={server.status}>
-	<button class="pill" type="button" onclick={toggle} aria-expanded={open} title="Debug info (D)">
-		<span class="dot" aria-hidden="true"></span>
-		{server.status} · lyrics {server.lyricsState} · line {line} · width {Math.round(settings.width)}% ({lyricWidth}) · font {fontSize}
-	</button>
+	{#if pillVisible}
+		<button class="pill" type="button" onclick={toggle} aria-expanded={open} title="Debug info (D)">
+			<span class="dot" aria-hidden="true"></span>
+			{server.status} · lyrics {server.lyricsState} · line {line} · width {Math.round(settings.width)}% ({lyricWidth}) · font {fontSize}
+		</button>
+	{/if}
 	{#if open}
 		<div class="panel">
 			{#each groups as [name, rows] (name)}

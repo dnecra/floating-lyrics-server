@@ -10,7 +10,7 @@ import {
 	WIDTH_DEFAULT
 } from './lyric-limits';
 import { readStoredJson, writeStoredJson } from './storage';
-import type { LyricMode, LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode } from './types';
+import type { LyricMode, LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode, LyricFont } from './types';
 
 /**
  * Scroller settings, persisted under their own key. The full player and the
@@ -33,15 +33,18 @@ export const FONT_WEIGHTS: Record<FontWeightPreset, { main: number; translation:
 };
 
 export const ROMANIZATION_MODES: RomanizationMode[] = ['both', 'romanized', 'translated', 'off'];
+export const LYRIC_FONTS: LyricFont[] = ['inter-tight', 'geist-mono'];
+export const FONT_FAMILY_NAMES: Record<LyricFont, string> = { 'inter-tight': 'Inter Tight', 'geist-mono': 'Geist Mono' };
 export const FONT_WEIGHT_PRESETS: FontWeightPreset[] = ['thin', 'regular', 'bold'];
 export const BACKGROUND_PRESETS: BackgroundPreset[] = ['none', 'solid'];
 export const COLOR_THEMES: ColorTheme[] = ['white', 'rose', 'amber', 'mint', 'sky', 'violet', 'dynamic'];
-export const LYRIC_ANIMATIONS: LyricAnimation[] = ['bounce', 'float', 'swell', 'glow'];
+export const LYRIC_ANIMATIONS: LyricAnimation[] = ['bounce', 'none'];
 
 type SavedSettings = {
 	version?: number;
 	romanizationMode?: RomanizationMode;
 	fontWeightPreset?: FontWeightPreset;
+	fontFamily?: LyricFont;
 	backgroundPreset?: BackgroundPreset;
 	position?: Place;
 	colorTheme?: ColorTheme;
@@ -60,6 +63,7 @@ export function nextInCycle<T>(list: T[], value: T): T {
 class ScrollerSettings {
 	romanizationMode = $state<RomanizationMode>('both');
 	fontWeightPreset = $state<FontWeightPreset>('bold');
+	fontFamily = $state<LyricFont>('inter-tight');
 	backgroundPreset = $state<BackgroundPreset>('solid');
 	colorTheme = $state<ColorTheme>('dynamic');
 	position = $state<Place>('middle');
@@ -99,6 +103,7 @@ class ScrollerSettings {
 		if (ROMANIZATION_MODES.includes(saved.romanizationMode as RomanizationMode)) {
 			this.romanizationMode = saved.romanizationMode as RomanizationMode;
 		}
+		if (saved.fontFamily && LYRIC_FONTS.includes(saved.fontFamily)) this.fontFamily = saved.fontFamily;
 		if (current && FONT_WEIGHT_PRESETS.includes(saved.fontWeightPreset as FontWeightPreset)) {
 			this.fontWeightPreset = saved.fontWeightPreset as FontWeightPreset;
 		}
@@ -128,6 +133,7 @@ class ScrollerSettings {
 			version: SCHEMA_VERSION,
 			romanizationMode: this.romanizationMode,
 			fontWeightPreset: this.fontWeightPreset,
+			fontFamily: this.fontFamily,
 			backgroundPreset: this.backgroundPreset,
 			position: this.position,
 			colorTheme: this.colorTheme,

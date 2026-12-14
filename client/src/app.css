@@ -1,3 +1,5 @@
+@import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@100..900&display=swap');
+
 :root {
 	--bg: #050505;
 	--ink: #ffffff;
@@ -66,7 +68,7 @@ body {
 	--dock-h: clamp(30px, 1.6vw, 40px); /* song info, cover and buttons */
 	position: relative; height: 100%; overflow: hidden; color: var(--ink); text-align: center;
 	display: grid; grid-template: minmax(0, 1fr) var(--dock-h) / minmax(0, 1fr);
-	row-gap: 18px; padding: 21px;
+	row-gap: 8px; padding: 21px;
 	transition: --ink 2s ease, --text-bg 2s ease;
 }
 .window[data-pos='left'] { text-align: left; }
@@ -84,6 +86,8 @@ body {
 .window[data-pos='right'] :is(.lyric-container, .width-guide) { justify-self: end; }
 /* lines never paint above or below the column; sideways stays open so glows are not cut */
 .lyric-container { touch-action: none; overflow-x: visible; overflow-y: clip; }
+/* Keep a new lyric deck completely unpainted until song info has finished appearing. */
+.lyric-container.waiting .lyric-region { opacity: 0; visibility: hidden; }
 .window > .width-guide { align-self: end; height: 72vh; max-height: 100%; }
 
 /* feathered top and bottom around the three lines (positions set by Lyrics.svelte) */
@@ -117,6 +121,7 @@ body {
 .lyric-region { position: relative; }
 
 .line {
+	font-family: var(--lyric-font, 'Inter Tight Variable'), sans-serif;
 	position: relative;
 	margin-bottom: max(8px, calc(var(--line-gap) * var(--z, 1)));
 	transform: translateY(600px); opacity: 0;
@@ -146,9 +151,13 @@ body {
 /* single mode shows one line resting on the bottom edge: no mask or clipping, so nothing
    under it (descenders, glow, text background) is cut. The new line starts fading in once it has risen a bit. */
 .lyric-container.single { overflow: visible; mask-image: none; }
-.single .line[data-look='active'] { transition-delay: 0.1s; }
-.lyric-region.entering .line { transition-duration: 1.8s; transition-delay: var(--enter-delay, 0s); }
-@media (prefers-reduced-motion: reduce) { .lyric-region .line { transition: none; } }
+.single .line[data-look='active'] { transition-delay: 0s; }
+/* Switching scroll/single layout is a simple fade: no morphing, sliding, or filter animation. */
+.lyric-container.mode-changing .line { transition: opacity 0.24s ease !important; transition-delay: 0s !important; filter: none !important; }
+.lyric-region.entering .line {
+	font-family: var(--lyric-font, 'Inter Tight Variable'), sans-serif; transition-duration: 1.8s; transition-delay: var(--enter-delay, 0s); }
+@media (prefers-reduced-motion: reduce) { .lyric-region .line {
+	font-family: var(--lyric-font, 'Inter Tight Variable'), sans-serif; transition: none; } }
 
 .text { font-size: calc(1em * var(--fit, 1)); font-weight: inherit; line-height: inherit; text-wrap: balance; }
 
@@ -168,7 +177,7 @@ body {
 }
 .sub.tr {
 	font-size: calc(var(--tr-size) * var(--fit, 1));
-	font-weight: var(--line-translation-weight);
+	font-weight: 300;
 	letter-spacing: 0.01em;
 	color: color-mix(in srgb, currentColor 88%, white 12%);
 }

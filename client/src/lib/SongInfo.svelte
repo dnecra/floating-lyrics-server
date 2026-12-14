@@ -4,7 +4,7 @@
 	import type { Place } from './types';
 
 	/** `away`: the lyric controls are taking this spot, so step aside. */
-	let { place, away = false, songId }: { place: Place; away?: boolean; songId: number } = $props();
+	let { place, away = false, songId, ready = $bindable(false) }: { place: Place; away?: boolean; songId: number; ready?: boolean } = $props();
 
 	let failed = $state('');
 	// deriveds, so the frequent playback updates don't restart anything
@@ -20,10 +20,12 @@
 	const latest = () => ({ title, artist, cover });
 	$effect(() => {
 		songId; // Re-run only when the server identifies a different song.
+		ready = false;
 		if (!initialized) {
 			initialized = true;
 			shown = untrack(latest);
-			return;
+			const frame = requestAnimationFrame(() => { ready = true; });
+			return () => cancelAnimationFrame(frame);
 		}
 
 		failed = '';
@@ -32,7 +34,7 @@
 		const swapTimer = setTimeout(() => {
 			shown = latest(); // read at swap time, not when the song changed
 			transition = 'in';
-			finishTimer = setTimeout(() => { transition = 'idle'; }, 500);
+			finishTimer = setTimeout(() => { transition = 'idle'; ready = true; }, 500);
 		}, 500);
 
 		return () => {
@@ -107,6 +109,7 @@
 <style>
 	/* the old and new song share one grid cell while they cross-fade */
 	.song-info {
+		font-family: var(--lyric-font, 'Inter Tight Variable'), sans-serif;
 		flex: none;
 		display: grid;
 		grid-template: 100% / minmax(0, 1fr);

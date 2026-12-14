@@ -22,8 +22,10 @@
 		karaoke?: boolean;
 		lyricAnimation?: LyricAnimation;
 		lyricMode?: LyricMode;
+		/** Wait until the song metadata has completed its entrance before drawing lyrics. */
+		songInfoReady?: boolean;
 	};
-	let { lines, active, playing = false, showRoma, showTr, zoom, place, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce', lyricMode = 'scroll' }: Props = $props();
+	let { lines, active, playing = false, showRoma, showTr, zoom, place, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce', lyricMode = 'scroll', songInfoReady = true }: Props = $props();
 
 	const elapsedMs = $derived(elapsed * 1000);
 
@@ -57,7 +59,7 @@
 	const RIPPLE = 0.045; // seconds between neighbouring lines
 	const RIPPLE_ROWS = 8; // the ripple stops growing after this many lines
 	const ENTER = 56; // px the lines rise from on first show
-	const ENTER_DELAY = 1.0; // wait for the song-info fade-out/swap/fade-in to finish
+	const ENTER_DELAY = 0; // song-info readiness is coordinated by the page before lyrics mount visually
 	const ENTER_EASE = [0.22, 1, 0.36, 1] as const; // smooth, gentle landing
 	const ENTER_TIME = 1.8; // seconds
 	const ENTER_STAGGER = 0.09; // seconds between lines
@@ -108,10 +110,20 @@
 	};
 
 	let stage: HTMLElement;
+	let modeFadeTimer: ReturnType<typeof setTimeout> | undefined;
+	$effect(() => {
+		lyricMode;
+		if (!stage) return;
+		stage.classList.add('mode-changing');
+		clearTimeout(modeFadeTimer);
+		modeFadeTimer = setTimeout(() => stage.classList.remove('mode-changing'), 280);
+		return () => clearTimeout(modeFadeTimer);
+	});
 	let region: HTMLElement; // .lyric-region: the lines themselves
 	let ready = $state(false); // wait for the font, so the first layout is the real one
 	let layoutTick = $state(0); // bumped whenever the stage or a line changes size
 	let settled = $state(false);
+	let positioned = $state(false); // reveal only after the first layout has been applied
 	let manual = $state<number | null>(null);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const current = $derived(active); // only changes when the line number does
@@ -409,6 +421,7 @@
 		}
 
 		entered = true;
+		positioned = true;
 		// the first mask is placed without a transition; later ones glide with the lines
 		if (!settled) requestAnimationFrame(() => (settled = true));
 		lastIndex = index;
@@ -430,7 +443,7 @@
 		void lyricMode;
 		const index = active;
 		const browsing = manual;
-		if (!ready) return;
+		if (!ready || !songInfoReady) return;
 		untrack(() => run(index, browsing));
 	});
 
@@ -514,19 +527,19 @@
 
 	// every style starts and ends at rest. `k` (0..1) shrinks how far a squeezed wave reaches.
 	const rise = (em: number) => (k: number) => ['translateY(0em)', `translateY(${-em * k}em)`, 'translateY(0em)'];
-	const SOFT = { duration: 2, times: [0, 0.5, 1], ease: 'easeInOut' as const };
 	const WAVES = {
-		bounce: { frames: rise(0.4), duration: 1.2, times: [0, 0.35, 1], ease: [[0.3, 0.5, 0.3, 1], [0.4, 0, 0.15, 1]] as [number, number, number, number][] },
-		float: { ...SOFT, frames: rise(0.12) },
-		swell: { ...SOFT, frames: (k: number) => ['scale(1)', `scale(${1 + 0.06 * k})`, 'scale(1)'] },
-		glow: { ...SOFT, frames: (_k: number) => ['translateY(0em)', 'translateY(0em)', 'translateY(0em)'] }
+		bounce: { frames: rise(0.4), duration: 1.2, times: [0, 0.35, 1], ease: [[0.3, 0.5, 0.3, 1], [0.4, 0, 0.15, 1]] as [number, number, number, number][] }
 	};
 	// When the clock is corrected the active line can step back a line and forward again. That is
 	// the same line coming back, not a new one: it must not bounce a second time.
 	const played = new WeakMap<HTMLElement, { at: number; kind: LyricAnimation }>();
 	const REPLAY_MS = 2500;
 	$effect(() => {
-		const { frames, duration, times, ease } = WAVES[lyricAnimation];
+		if (lyricAnimation !== 'bounce') {
+			[...waves.keys()].forEach(settle);
+			return;
+		}
+		const { frames, duration, times, ease } = WAVES.bounce;
 		const row = rows()[current];
 		if (!row || calm() || document.hidden) return;
 		[...waves.keys()].forEach(settle); // the previous line's, and this one's if it is activated again within its own wave
@@ -587,7 +600,7 @@
 				go.finished.then(() => ['height', 'margin-top', 'opacity', 'overflow'].forEach((p) => node.style.removeProperty(p)));
 			}
 		});
-		return { duration: 320 };
+		return { duration: 0 };
 	}
 
 	// ── hidden tab ──────────────────────────────────────────────────────────
@@ -651,7 +664,7 @@
 		if (e.pointerId === drag?.id) drag = null;
 	}
 
-	$effect(() => () => clearTimeout(timer));
+	$effect(() => () => { clearTimeout(timer); clearTimeout(modeFadeTimer); });
 </script>
 
 {#snippet boxes(text: string, start: number, on: boolean)}
@@ -669,6 +682,8 @@
 	bind:this={stage}
 	class:settled
 	class:single={lyricMode === 'single'}
+	class:waiting={!songInfoReady || !positioned}
+
 	style:width={`${width}%`}
 	onpointerdown={pointerdown}
 >
