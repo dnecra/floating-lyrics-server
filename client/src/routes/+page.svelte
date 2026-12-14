@@ -8,11 +8,19 @@
 	import LyricControl from '#lib/LyricControl.svelte';
 	import LyricDeck from '#lib/LyricDeck.svelte';
 	import { server } from '#lib/connection.svelte.ts';
+	import { isTauriWebview } from '#lib/platform.ts';
 	import { FONT_WEIGHTS, settings } from '#lib/settings.svelte.ts';
 	import { themeColors } from '#lib/theme.svelte.ts';
 	import { attachWheelResize } from '#lib/wheel.ts';
 
+	// The overlay inside the Tauri wrapper is transparent over the desktop: the
+	// ambient background is browser-only decoration there. Set after mount so
+	// hydration matches the prerendered page.
+	let embedded = $state(false);
+
 	onMount(() => {
+		embedded = isTauriWebview();
+		document.documentElement.classList.toggle('embedded', embedded);
 		const disconnectServer = server.connect();
 		// Wheel resizes the text instead of scrolling: 4px steps, kept inside the
 		// limits the current lyric width allows (see lyric-limits.ts). Wheel down = smaller.
@@ -22,6 +30,7 @@
 			onStep: (steps) => settings.stepFont(-steps)
 		});
 		return () => {
+			document.documentElement.classList.remove('embedded');
 			detachWheel();
 			disconnectServer();
 		};
@@ -69,7 +78,9 @@
 
 <svelte:head><title>Floating Lyrics</title></svelte:head>
 
-<AmbientBg color={colors.bg} accent={colors.ink} />
+{#if !embedded}
+	<AmbientBg color={colors.bg} accent={colors.ink} />
+{/if}
 
 <div
 	class="window"

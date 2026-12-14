@@ -38,7 +38,8 @@
 		lyricMode = $bindable<LyricMode>('scroll')
 	}: Props = $props();
 
-	// Width is a percentage of the stage. The font size limits follow it (see lyric-limits.ts).
+	// Width is a percentage of the stage. The font size limits follow it (see lyric-limits.ts)
+	// unless the wheel has detached the size; changing the width ties it back.
 	const MIN = WIDTH_MIN;
 	const MAX = WIDTH_MAX;
 	const IDLE_TOUCH = 4000; // touch has no hover: the controls go away after this long without a touch

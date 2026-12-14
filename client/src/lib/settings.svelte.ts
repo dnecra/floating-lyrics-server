@@ -7,7 +7,8 @@ import {
 	FONT_SIZE_MIN,
 	fontBoundsForWidth,
 	stepFontSize,
-	WIDTH_DEFAULT
+	WIDTH_DEFAULT,
+	type FontBounds
 } from './lyric-limits';
 import { readStoredJson, writeStoredJson } from './storage';
 import type { LyricMode, LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode, LyricFont } from './types';
@@ -60,6 +61,9 @@ export function nextInCycle<T>(list: T[], value: T): T {
 	return list[(Math.max(0, list.indexOf(value)) + 1) % list.length];
 }
 
+/** Font size limits when the wheel has detached the size from the container width. */
+const FREE_BOUNDS: FontBounds = { min: FONT_SIZE_MIN, max: FONT_SIZE_MAX };
+
 class ScrollerSettings {
 	romanizationMode = $state<RomanizationMode>('both');
 	fontWeightPreset = $state<FontWeightPreset>('bold');
@@ -68,7 +72,20 @@ class ScrollerSettings {
 	colorTheme = $state<ColorTheme>('dynamic');
 	position = $state<Place>('middle');
 	/** Lyric container width, % of the stage. */
-	width = $state(WIDTH_DEFAULT);
+	#width = $state(WIDTH_DEFAULT);
+	get width(): number {
+		return this.#width;
+	}
+	/** Any width change (handle drag, keyboard nudge, load) ties the font size to the width again. */
+	set width(value: number) {
+		this.#width = value;
+		this.widthTied = true;
+	}
+	/**
+	 * True while the font size follows the width-derived bounds. The wheel
+	 * detaches it (global limits only) until the width is changed again.
+	 */
+	widthTied = $state(true);
 	/**
 	 * The font size the user asked for (px). It is never rewritten by the width, so
 	 * dragging the container narrow and back again gives the same size back.
@@ -80,19 +97,30 @@ class ScrollerSettings {
 
 	/** What the current width allows, px. Moves continuously with `width`. */
 	fontBounds = $derived(fontBoundsForWidth(this.width));
-	/** What is actually drawn: the chosen size, pulled inside the bounds of the current width. */
-	effectiveFontSize = $derived(clampFontSize(this.fontSize, this.fontBounds));
+	/**
+	 * What is actually drawn: the chosen size, pulled inside the current bounds.
+	 * After a wheel step the width bounds no longer apply, only the global ones.
+	 */
+	effectiveFontSize = $derived(
+		clampFontSize(this.fontSize, this.widthTied ? this.fontBounds : FREE_BOUNDS)
+	);
 	/** The same size as a factor of the base size in app.css: what `--z` and the mover work in. */
 	zoom = $derived(this.effectiveFontSize / FONT_SIZE_BASE);
 
 	private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
-	/** One wheel notch. Starts from what is on screen, and never leaves the bounds of the current width. */
+	/**
+	 * One wheel notch. Starts from what is on screen. The wheel also detaches
+	 * the size from the width-derived bounds: from here it steps within the
+	 * global limits until a width change ties it back.
+	 */
 	stepFont(direction: number): void {
 		const steps = Math.abs(Math.round(direction));
+		if (!steps) return;
 		const sign = Math.sign(direction);
 		let size = this.effectiveFontSize;
-		for (let i = 0; i < steps; i++) size = stepFontSize(size, sign, this.fontBounds);
+		this.widthTied = false;
+		for (let i = 0; i < steps; i++) size = stepFontSize(size, sign, FREE_BOUNDS);
 		this.fontSize = size;
 	}
 

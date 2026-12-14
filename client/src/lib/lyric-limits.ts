@@ -35,6 +35,9 @@ export const WIDTH_MAX = 45;
 //
 // Keep MAX_AT_MIN_WIDTH above the default size at the default width, and
 // MIN_AT_MAX_WIDTH below it, so the defaults always sit inside their own bounds.
+//
+// The wheel can detach the font size from these bounds (it then only respects
+// FONT_SIZE_MIN/MAX) until the container width is changed again.
 export const MAX_FONT_AT_MIN_WIDTH = 36;
 export const MIN_FONT_AT_MAX_WIDTH = 40;
 

@@ -54,6 +54,9 @@
 * { box-sizing: border-box; margin: 0; }
 html, body { height: 100%; overflow: hidden; }
 html { background: var(--bg); } /* not on body: it would cover the ambient layer */
+/* The Tauri overlay floats over the desktop with no ambient layer: no backdrop at all.
+   `color-scheme: normal` keeps the UA from painting its dark base behind a transparent page. */
+html.embedded { background: transparent; color-scheme: normal; }
 body {
 	color: var(--ink);
 	font-family: 'Inter Tight Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
