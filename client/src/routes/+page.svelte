@@ -17,6 +17,9 @@
 	// ambient background is browser-only decoration there. Set after mount so
 	// hydration matches the prerendered page.
 	let embedded = $state(false);
+	// The wrapper holds Alt+Shift+F to hand the mouse back; while held it also
+	// asks the page to force the lyric controls open.
+	let holdControls = $state(false);
 
 	onMount(() => {
 		embedded = isTauriWebview();
@@ -31,10 +34,12 @@
 			hideLyrics?: () => void;
 			showLyrics?: () => void;
 			toggleLyrics?: () => void;
+			__floatingLyricsHold?: (held: boolean) => void;
 		};
 		consoleWindow.hideLyrics = hideLyrics;
 		consoleWindow.showLyrics = showLyrics;
 		consoleWindow.toggleLyrics = toggleLyrics;
+		consoleWindow.__floatingLyricsHold = (held) => (holdControls = held);
 
 		// DevTools visual controls. These are runtime-only and do not touch saved settings.
 		const root = document.documentElement;
@@ -71,6 +76,8 @@
 			if (consoleWindow.hideLyrics === hideLyrics) delete consoleWindow.hideLyrics;
 			if (consoleWindow.showLyrics === showLyrics) delete consoleWindow.showLyrics;
 			if (consoleWindow.toggleLyrics === toggleLyrics) delete consoleWindow.toggleLyrics;
+			delete consoleWindow.__floatingLyricsHold;
+			holdControls = false;
 			if (consoleVisuals.toggleBlur === toggleBlur) delete consoleVisuals.toggleBlur;
 			if (consoleVisuals.toggleFancy === toggleFancy) delete consoleVisuals.toggleFancy;
 			root.classList.remove('dev-no-blur', 'dev-no-fancy');
@@ -166,6 +173,7 @@
 
 		<LyricControl
 			bind:visible={controlsOpen}
+			forceVisible={holdControls}
 			{hasSubs}
 			{hasWords}
 			bind:karaoke={settings.karaoke}

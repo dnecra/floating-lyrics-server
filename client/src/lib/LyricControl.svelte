@@ -15,6 +15,8 @@
 		width?: number;
 		/** Whether the button bar is showing. The page uses it to move the song info out of the way. */
 		visible?: boolean;
+		/** Keeps the bar open regardless of hover (the Alt+Shift+F hold). */
+		forceVisible?: boolean;
 		hasSubs?: boolean;
 		hasWords?: boolean;
 		karaoke?: boolean;
@@ -31,6 +33,7 @@
 		place = $bindable<Place>('middle'),
 		width = $bindable(WIDTH_DEFAULT),
 		visible = $bindable(false),
+		forceVisible = false,
 		hasSubs = false,
 		hasWords = false,
 		karaoke = $bindable(true),
@@ -60,7 +63,7 @@
 	let open = $state(false); // the controls are up (the width guide follows this)
 	// while a width handle is dragged, the bar hands its spot back to the song info
 	$effect.pre(() => {
-		visible = open && !dragging;
+		visible = (open || forceVisible) && !dragging;
 	});
 	let inside = false; // a mouse or pen is somewhere over the page
 	let hasFocus = false; // keyboard focus is on a control
