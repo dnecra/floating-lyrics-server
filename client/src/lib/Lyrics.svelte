@@ -188,28 +188,16 @@
 			const el = els[Math.min(Math.max(i, 0), els.length - 1)]; // before the first line, the first line waits at the focus
 			return el ? el.offsetTop + el.offsetHeight / 2 : 0;
 		};
-		const keep = KEEP[style];
-		let focus: number;
-		let anchor: number;
-		if (Number.isFinite(keep.after)) {
-			const anchorIndex = Math.min(index + keep.after, els.length - 1);
-			const el = els[Math.max(0, anchorIndex)];
-			anchor = el ? el.offsetTop + el.offsetHeight : 0;
-			focus = view;
-		} else {
-			anchor = middle(index);
-			focus = view / 2;
-		}
-		let follow = focus - anchor;
-		let ceil = focus - middle(0);
-		let floor = focus - middle(els.length - 1);
-		if (style === 'scroll') {
-			const last = els[els.length - 1];
-			const bottom = view - (last.offsetTop + last.offsetHeight);
-			follow = Math.max(follow, bottom);
-			floor = Math.max(floor, bottom);
-			ceil = Math.max(ceil, floor);
-		}
+		const bottom = (i: number) => {
+			const el = els[Math.min(Math.max(i, 0), els.length - 1)];
+			return el ? el.offsetTop + el.offsetHeight : 0;
+		};
+		const scroll = style === 'scroll';
+		// scroll mode keeps two upcoming lines under the active one
+		const anchor = bottom(index + (scroll ? 2 : KEEP[style].after));
+		const follow = view - anchor;
+		const ceil = view - (scroll ? bottom(0) : middle(0));
+		const floor = view - (scroll ? bottom(els.length - 1) : middle(els.length - 1));
 		const S = browsing === null ? follow : Math.min(ceil, Math.max(floor, browsing));
 		return { S, anchor, follow, floor, ceil };
 	}
@@ -361,7 +349,9 @@
 			}
 
 			// look: only animate when it actually changes
-			const whole = tops[i] + S >= -4 && tops[i] + h + S <= view + 4;
+			// scroll mode fills the lower half of the screen, like the width guide
+			const ceiling = style === 'scroll' ? Math.max(0, view - window.innerHeight / 2) : 0;
+			const whole = tops[i] + S >= ceiling - 4 && tops[i] + h + S <= view + 4;
 			const key = browsing !== null ? (whole ? 'browsing' : 'hidden') : i === index ? 'active' : !shown(i) || !whole ? 'hidden' : near ? 'inactive' : 'far';
 			if (row.look !== key) {
 				const look = key === 'far' ? LOOK.inactive : LOOK[key];
@@ -404,28 +394,52 @@
 
 	// Zoom changes the layout at once; scale the whole block from its old size so
 	// the change reads as one smooth motion instead of every line jumping. Each
-	// new step continues from the current visual scale, so fast wheel runs never
-	// restart the animation from a stale value.
+	// new change continues from the current visual scale AND its current speed, so
+	// neither a fast wheel run nor a width drag (which changes the size every frame)
+	// restarts the motion from standstill: the text glides instead of stuttering.
+	//
+	// The scale chases 1 with a critically damped spring (no overshoot), integrated here
+	// with its exact solution, so its speed is tracked by us and is only ever carried over.
+	// (A Motion value's own velocity also counts the jump we make to keep the visible size, and feeds back.)
+	const ZOOM_OMEGA = (2 * Math.PI) / 0.4; // settles in about 0.4 s, like the springs above
+	let zoomX = 0; // scale - 1
+	let zoomV = 0; // its speed, per second
+	let zoomFrame = 0;
+	let zoomAt = 0;
+	function zoomStep(now: number) {
+		const dt = Math.min(0.05, Math.max(0, (now - zoomAt) / 1000));
+		zoomAt = now;
+		const e = Math.exp(-ZOOM_OMEGA * dt);
+		const c = zoomV + ZOOM_OMEGA * zoomX;
+		zoomX = (zoomX + c * dt) * e;
+		zoomV = (zoomV - ZOOM_OMEGA * c * dt) * e;
+		if (Math.abs(zoomX) < 1e-4 && Math.abs(zoomV) < 1e-3) {
+			zoomX = zoomV = zoomFrame = 0;
+			track.style.scale = '';
+			return;
+		}
+		// set directly: a CSS variable here would re-style every line on every step
+		track.style.scale = String(1 + zoomX);
+		zoomFrame = requestAnimationFrame(zoomStep);
+	}
+	onMount(() => () => cancelAnimationFrame(zoomFrame));
+
 	let lastZoom = untrack(() => zoom);
-	let zoomAnimation: AnimationPlaybackControls | undefined;
 	$effect(() => {
 		const next = zoom;
 		const ratio = lastZoom / next;
 		lastZoom = next;
 		if (ratio === 1 || !ready || calm()) return;
-		// set directly: a CSS variable here would re-style every line on every step
 		track.style.transformOrigin = `${place === 'left' ? 'left' : place === 'right' ? 'right' : 'center'} ${drawnAt}px`;
-		zoomAnimation?.stop();
-		const from = (Number(track.style.scale) || 1) * ratio;
-		track.style.scale = String(from);
-		// drive the CSS `scale` property ourselves: animate(track, { scale: 1 })
-		// works on `transform`, which left `scale` stuck at its starting value
-		zoomAnimation = animate(from, 1, {
-			type: 'spring',
-			visualDuration: 0.4,
-			bounce: 0,
-			onUpdate: (value) => (track.style.scale = String(value))
-		});
+		// the layout is already at its new size: scale the block back so it looks the same as a moment ago
+		const scale = (1 + zoomX) * ratio;
+		zoomX = scale - 1;
+		zoomV *= ratio;
+		track.style.scale = String(scale);
+		if (!zoomFrame) {
+			zoomAt = performance.now();
+			zoomFrame = requestAnimationFrame(zoomStep);
+		}
 	});
 
 	// ── words ───────────────────────────────────────────────────────────────

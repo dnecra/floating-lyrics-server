@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { server } from './connection.svelte.ts';
 	import type { Place } from './types';
-	import { words } from './words';
 
 	/** `away`: the lyric controls are taking this spot, so step aside. */
 	let { place, width, away = false }: { place: Place; width: number; away?: boolean } = $props();
@@ -34,11 +33,6 @@
 	}
 </script>
 
-{#snippet boxes(text: string)}
-	{@const list = words(text)}
-	{#each list as word, w (w)}<span class="word">{word.text}</span>{word.space ? ' ' : ''}{/each}
-{/snippet}
-
 {#if server.song?.title}
 	<div class="song-info" data-pos={place} data-away={away} aria-hidden={away} style:max-width={`${width}%`}>
 		<div class="album-cover">
@@ -56,9 +50,9 @@
 			{/if}
 		</div>
 		<div class="song-text">
-			<p class="title" use:marquee><span class="run">{@render boxes(server.song.title)}</span></p>
+			<p class="title" use:marquee><span class="run"><span class="word">{server.song.title}</span></span></p>
 			{#if server.song.artist}
-				<p class="artist" use:marquee><span class="run">{@render boxes(server.song.artist)}</span></p>
+				<p class="artist" use:marquee><span class="run"><span class="word">{server.song.artist}</span></span></p>
 			{/if}
 		</div>
 	</div>
@@ -129,12 +123,12 @@
 	}
 	.title {
 		font-size: clamp(12px, 0.625vw, 15px);
-		font-weight: 700;
+		font-weight: 800;
 		line-height: 1.3;
 	}
 	.artist {
 		font-size: clamp(10px, 0.521vw, 12px);
-		font-weight: 700;
+		font-weight: 500;
 		margin-top: 1px;
 	}
 	/* Centre layout: title and artist sit side by side, much larger. */

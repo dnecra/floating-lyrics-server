@@ -26,8 +26,62 @@
 		`${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, '0')}`;
 	const line = $derived(`${server.active + 1}/${server.lines.length}`);
 
+	// read from the page itself, refreshed with the 500 ms clock
+	const fontSize = $derived.by(() => {
+		void now;
+		if (typeof document === 'undefined') return '-';
+		const el = document.querySelectorAll('.lyric-container .line')[Math.max(0, server.active)]?.querySelector('.text');
+		const zoom = settings.zoom;
+		return el && zoom ? `${Math.round(parseFloat(getComputedStyle(el).fontSize))}px` : '-';
+	});
+
+	const find = (selector: string) => document.querySelector<HTMLElement>(selector);
+	const box = (selector: string) => {
+		const el = find(selector);
+		return el ? `${el.offsetWidth} × ${el.offsetHeight} px` : '-';
+	};
+	const font = (el: Element | null | undefined) =>
+		el ? `${+parseFloat(getComputedStyle(el).fontSize).toFixed(1)} px` : '-';
+	const style = (selector: string, property: string) => {
+		const el = find(selector);
+		return el ? getComputedStyle(el).getPropertyValue(property) : '-';
+	};
+	// every size on screen, measured from the page
+	function sizes(): [string, string | number][] {
+		if (typeof document === 'undefined') return [];
+		const row = document.querySelectorAll('.lyric-container .line')[Math.max(0, server.active)];
+		return [
+			['viewport', `${innerWidth} × ${innerHeight} px @${devicePixelRatio}x`],
+			['window padding', style('.window', 'padding-left')],
+			['row gap', style('.window', 'row-gap')],
+			['width setting', `${Math.round(settings.width)}%`],
+			['lyric container', box('.lyric-container')],
+			['width guide', box('.width-guide')],
+			['font size (chosen)', `${+settings.fontSize.toFixed(1)} px`],
+			['font size (allowed)', `${+settings.fontBounds.min.toFixed(1)} – ${+settings.fontBounds.max.toFixed(1)} px`],
+			['font size (drawn)', `${+settings.effectiveFontSize.toFixed(1)} px, zoom ${+settings.zoom.toFixed(3)}x`],
+			['line font', font(row)],
+			['lyric text', font(row?.querySelector('.text'))],
+			['romaji / translation', font(row?.querySelector('.sub'))],
+			['line spacing', style('.lyric-container .line', 'margin-bottom')],
+			['song info', box('.song-info')],
+			['album cover', box('.album-cover')],
+			['title font', font(find('.song-info .title'))],
+			['artist font', font(find('.song-info .artist'))],
+			['control bar', box('.lyric-control')],
+			['control button', box('.ctl-item')]
+		];
+	}
+	const lyricWidth = $derived.by(() => {
+		void now;
+		void settings.width;
+		const el = typeof document === 'undefined' ? null : find('.lyric-container');
+		return el ? `${el.offsetWidth}px` : '-';
+	});
+
 	const groups = $derived.by(() => {
 		if (!open) return [];
+		void now; // keep the sizes live
 		const d = server.debug;
 		const song = server.song;
 		const current = server.lines[server.active];
@@ -62,8 +116,9 @@
 				['line start', current ? clock(current.t / 1000) : '-'],
 				['next line in', next ? ms(next.t - server.elapsed * 1000) : '-']
 			]],
+			['Sizes', sizes()],
 			['Display', [
-				['layout', `${settings.position}, ${Math.round(settings.width)}rem, ${settings.zoom}x`],
+				['layout', `${settings.position}, ${Math.round(settings.width)}%, ${+settings.effectiveFontSize.toFixed(1)}px`],
 				['theme', `${settings.colorTheme}, cover seed ${server.coverSeed?.toString(16) ?? '-'}`],
 				['style', `${settings.fontWeightPreset}, bg ${settings.backgroundPreset}, romaji ${settings.romanizationMode}`]
 			]]
@@ -86,7 +141,7 @@
 <div class="debug" data-debug data-status={server.status}>
 	<button class="pill" type="button" onclick={toggle} aria-expanded={open} title="Debug info (D)">
 		<span class="dot" aria-hidden="true"></span>
-		{server.status} · lyrics {server.lyricsState} · line {line}
+		{server.status} · lyrics {server.lyricsState} · line {line} · width {Math.round(settings.width)}% ({lyricWidth}) · font {fontSize}
 	</button>
 	{#if open}
 		<div class="panel">
@@ -174,5 +229,9 @@
 	}
 	.panel .pill {
 		margin-top: 10px;
+	}
+	.panel {
+		max-height: calc(100dvh - 80px);
+		overflow-y: auto;
 	}
 </style>

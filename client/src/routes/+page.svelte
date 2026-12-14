@@ -7,21 +7,18 @@
 	import LyricControl from '#lib/LyricControl.svelte';
 	import Lyrics from '#lib/Lyrics.svelte';
 	import { server } from '#lib/connection.svelte.ts';
-	import { clampZoom, FONT_ZOOM_STEP } from '#lib/font-size.ts';
 	import { FONT_WEIGHTS, settings } from '#lib/settings.svelte.ts';
 	import { themeColors } from '#lib/theme.svelte.ts';
 	import { attachWheelResize } from '#lib/wheel.ts';
 
 	onMount(() => {
 		const disconnectServer = server.connect();
-		// Wheel resizes the text instead of scrolling; the step values are the
-		// legacy ones (4px steps between 16px and 128px).
+		// Wheel resizes the text instead of scrolling: 4px steps, kept inside the
+		// limits the current lyric width allows (see lyric-limits.ts). Wheel down = smaller.
 		const detachWheel = attachWheelResize({
 			// let the debug panel scroll
 			shouldIgnore: (e) => e.target instanceof Element && !!e.target.closest('[data-debug]'),
-			onStep: (steps) => {
-				settings.zoom = clampZoom(settings.zoom - steps * FONT_ZOOM_STEP);
-			}
+			onStep: (steps) => settings.stepFont(-steps)
 		});
 		return () => {
 			detachWheel();
@@ -66,7 +63,7 @@
 		settings.lyricMode;
 		settings.colorTheme;
 		settings.width;
-		settings.zoom;
+		settings.fontSize;
 		settings.karaoke;
 		settings.lyricAnimation;
 		untrack(() => settings.scheduleSave());

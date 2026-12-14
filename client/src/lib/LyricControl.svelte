@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { animate, stagger } from 'motion';
 	import { onMount } from 'svelte';
+	import { clampWidth as limitWidth, WIDTH_DEFAULT, WIDTH_MAX, WIDTH_MIN } from './lyric-limits';
 	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, LYRIC_ANIMATIONS, LYRIC_MODES, nextInCycle, ROMANIZATION_MODES } from './settings.svelte';
 	import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, LyricMode, Place, RomanizationMode } from './types';
 
@@ -27,7 +28,7 @@
 		colorTheme = $bindable<ColorTheme>('dynamic'),
 		place = $bindable<Place>('middle'),
 		lyricMode = $bindable<LyricMode>('scroll'),
-		width = $bindable(90),
+		width = $bindable(WIDTH_DEFAULT),
 		visible = $bindable(false),
 		hasSubs = false,
 		hasWords = false,
@@ -35,10 +36,9 @@
 		lyricAnimation = $bindable<LyricAnimation>('bounce')
 	}: Props = $props();
 
-	// Width is a percentage of the stage, matching the legacy
-	// --lyrics-min-width / --lyrics-max-width range.
-	const MIN = 10;
-	const MAX = 98;
+	// Width is a percentage of the stage. The font size limits follow it (see lyric-limits.ts).
+	const MIN = WIDTH_MIN;
+	const MAX = WIDTH_MAX;
 	const IDLE_TOUCH = 4000; // touch has no hover: the controls go away after this long without a touch
 	const PLACES: Place[] = ['left', 'middle', 'right'];
 	const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -58,8 +58,8 @@
 	function cyclePlace() {
 		place = PLACES[(PLACES.indexOf(place) + 1) % PLACES.length];
 	}
-	function clampWidth(value: number, max = MAX) {
-		return Math.round(Math.min(max, Math.max(MIN, value)));
+	function clampWidth(value: number) {
+		return Math.round(limitWidth(value));
 	}
 
 	let bar: HTMLElement;
@@ -180,7 +180,7 @@
 		const { x, left, size, side } = drag;
 		const center = left + size / 2;
 		const px = place === 'left' ? x - left : place === 'right' ? left + size - x : 2 * (side === 'start' ? center - x : x - center);
-		width = Math.min(MAX, Math.max(MIN, (px / size) * 100));
+		width = limitWidth((px / size) * 100);
 	}
 	function endDrag(e: PointerEvent) {
 		if (drag?.id !== e.pointerId) return;
@@ -232,9 +232,8 @@
 >
 			<button class="ctl-item" type="button" onclick={cyclePlace} aria-label={`Lyrics position: ${place}`}>
 				<svg viewBox="0 0 16 16" aria-hidden="true">
-					<rect x={aligns[0]} y="3" width="10" height="1.8" rx="0.9" fill="currentColor" />
-					<rect x={aligns[1]} y="7.1" width="14" height="1.8" rx="0.9" fill="currentColor" />
-					<rect x={aligns[2]} y="11.2" width="10" height="1.8" rx="0.9" fill="currentColor" />
+					<rect x="1.2" y="2.7" width="13.6" height="10.6" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.3" />
+					<rect x={place === 'left' ? 3.3 : place === 'right' ? 8.7 : 6} y="5" width="4" height="6" rx="1" fill="currentColor" />
 				</svg>
 				<span class="label">Position · {place}</span>
 			</button>
@@ -254,31 +253,28 @@
 				<span class="label">Lyric mode · {lyricMode}</span>
 			</button>
 
-			{#if hasWords}
-			<button class="ctl-item" class:on={karaoke} type="button" onclick={() => (karaoke = !karaoke)} aria-pressed={karaoke} aria-label="Karaoke word sync">
+			<button class="ctl-item" class:on={karaoke && hasWords} type="button" disabled={!hasWords} onclick={() => (karaoke = !karaoke)} aria-pressed={karaoke && hasWords} aria-label="Karaoke word sync">
 				<span class="glyph" aria-hidden="true">K</span>
-				<span class="label">Karaoke · {karaoke ? 'on' : 'off'}</span>
+				<span class="label">Karaoke · {!hasWords ? 'unavailable' : karaoke ? 'on' : 'off'}</span>
 			</button>
-			{/if}
 
 			<button class="ctl-item" type="button" onclick={() => (lyricAnimation = nextInCycle(LYRIC_ANIMATIONS, lyricAnimation))} aria-label={`Animation: ${lyricAnimation}`}>
 				<span class="glyph" aria-hidden="true">✦</span>
 				<span class="label">Animation · {lyricAnimation}</span>
 			</button>
 
-			{#if hasSubs}
 			<button
 				class="ctl-item"
-				class:on={romanizationMode !== 'off'}
+				class:on={hasSubs && romanizationMode !== 'off'}
+				disabled={!hasSubs}
 				type="button"
 				onclick={() => (romanizationMode = nextInCycle(ROMANIZATION_MODES, romanizationMode))}
 				aria-pressed={romanizationMode !== 'off'}
 				aria-label="Subtitle mode"
 			>
 				<span class="glyph" aria-hidden="true">Aa</span>
-				<span class="label">Subtitles · {romanizationMode}</span>
+				<span class="label">Subtitles · {hasSubs ? romanizationMode : 'unavailable'}</span>
 			</button>
-			{/if}
 
 			<button
 				class="ctl-item"
@@ -309,8 +305,12 @@
 				aria-label="Text background"
 			>
 				<svg viewBox="0 0 16 16" aria-hidden="true">
-					<circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.3" />
-					<path d="M8 2.4a5.6 5.6 0 0 1 0 11.2Z" fill="currentColor" />
+					{#if backgroundPreset !== 'none'}
+						<rect x="1.5" y="1.5" width="13" height="13" rx="3.2" fill="currentColor" />
+					{:else}
+						<rect x="1.8" y="1.8" width="12.4" height="12.4" rx="3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2.4 2" />
+					{/if}
+					<path d="M5 11.4 8 4.6l3 6.8M6.2 9h3.6" fill="none" stroke={backgroundPreset !== 'none' ? '#222' : 'currentColor'} stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
 				</svg>
 				<span class="label">Background · {backgroundPreset}</span>
 			</button>
@@ -359,8 +359,9 @@
 		align-items: center;
 		justify-content: center;
 		flex: 0 0 auto;
-		width: var(--dock-h);
-		height: var(--dock-h);
+		/* a circle reads smaller than the square cover, so it gets 10% extra */
+		width: calc(var(--dock-h) * 1.1);
+		height: calc(var(--dock-h) * 1.1);
 		padding: 0;
 		border-radius: 50%;
 		border: 1px solid rgba(255, 255, 255, 0.16);
@@ -375,7 +376,10 @@
 			color 0.18s,
 			transform 0.18s;
 	}
-	.ctl-item:hover {
+	.ctl-item:disabled > :not(.label) {
+		opacity: 0.35;
+	}
+	.ctl-item:hover:not(:disabled) {
 		background: rgba(58, 58, 58, 0.95);
 		border-color: rgba(255, 255, 255, 0.3);
 		color: #fff;
@@ -389,7 +393,7 @@
 		outline-offset: 2px;
 	}
 	.ctl-item:disabled {
-		opacity: 0.4;
+		border-style: dashed;
 		cursor: default;
 	}
 	.ctl-item.on {
@@ -480,7 +484,7 @@
 		translate: -50% 0;
 		border-radius: 6px;
 	}
-	.edge::before { top: 0; bottom: 0; width: 1px; background: rgba(255, 255, 255, 0.3); }
+	.edge::before { top: 0; bottom: 0; width: 2px; background: linear-gradient(to top, rgba(255, 255, 255, 0.4) 50%, transparent); }
 	.edge::after { top: calc(50% - 18px); width: 6px; height: 36px; background: rgba(235, 235, 235, 0.9); }
 	.edge:focus-visible::after { outline: 2px solid #fff; outline-offset: 2px; }
 

@@ -65,7 +65,7 @@ body {
 	--lyric-window: calc(var(--lyric-size) * var(--z, 1) * var(--window-lines));
 	position: relative; height: 100%; overflow: hidden; color: var(--ink); text-align: center;
 	display: grid; grid-template: minmax(0, 1fr) var(--dock-h) / minmax(0, 1fr);
-	row-gap: 24px; padding: 28px;
+	row-gap: 18px; padding: 21px;
 }
 .window[data-pos='left'] { text-align: left; }
 .window[data-pos='right'] { text-align: right; }
@@ -78,9 +78,8 @@ body {
 }
 .window[data-pos='left'] > :is(.lyric-container, .width-guide) { justify-self: start; }
 .window[data-pos='right'] > :is(.lyric-container, .width-guide) { justify-self: end; }
-/* scroll mode is a band of lines at the bottom of the row */
-.window[data-mode='scroll'] > :is(.lyric-container, .width-guide) { align-self: end; max-height: var(--lyric-window); }
 .lyric-container { touch-action: none; }
+.window > .width-guide { align-self: end; height: 50vh; max-height: 100%; }
 
 .window > .song-info,
 .window > .lyric-control { grid-area: 2 / 1; align-self: center; height: var(--dock-h); }
