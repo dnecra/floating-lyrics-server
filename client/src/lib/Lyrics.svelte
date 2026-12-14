@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { animate, motionValue, type AnimationPlaybackControls } from 'motion';
 	import { onMount, untrack } from 'svelte';
-	import type { Line, LyricMode, Place, TimedWord } from './types';
+	import { WORD_LEAD_MS } from './timing';
+	import type { LyricAnimation, Line, LyricMode, Place, TimedWord } from './types';
 	import { words } from './words';
 
 	type Props = {
@@ -19,10 +20,12 @@
 		elapsed?: number;
 		/** Lines before this index are faded out (blank-line cutoff). */
 		cutoff?: number;
+		karaoke?: boolean;
+		lyricAnimation?: LyricAnimation;
 	};
-	let { lines, active, playing = false, showRoma, showTr, zoom, place, lyricMode, width, elapsed = 0, cutoff = -1 }: Props = $props();
+	let { lines, active, playing = false, showRoma, showTr, zoom, place, lyricMode, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce' }: Props = $props();
 
-	const elapsedMs = $derived(elapsed * 1000);
+	const elapsedMs = $derived(elapsed * 1000 + WORD_LEAD_MS);
 
 	// ── How the motion works ────────────────────────────────────────────────
 	// The browser lays the lines out in normal flow, so they can never overlap.
@@ -79,6 +82,8 @@
 		}
 		return tokens;
 	}
+	const NOTE = /^[\s♪♫♬♩🎵🎶\uFE0F]*$/u;
+	const isNote = (s: string) => NOTE.test(s);
 	// each row starts its own wave after the one above it
 	const ROW = 240;
 	const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -100,7 +105,6 @@
 	};
 
 	let stage: HTMLElement;
-	let win: HTMLElement; // the window the lines are measured and clipped against
 	let track: HTMLElement;
 	let ready = $state(false); // wait for the font, so the first layout is the real one
 	let layoutTick = $state(0); // bumped whenever the stage or a line changes size
@@ -121,7 +125,7 @@
 
 	onMount(() => {
 		let alive = true;
-		void win.offsetHeight; // lay out once so the font starts loading
+		void stage.offsetHeight; // lay out once so the font starts loading
 		const wait = new Promise((done) => setTimeout(done, 1200));
 		Promise.race([document.fonts.ready, wait]).then(() => requestAnimationFrame(() => alive && (ready = true)));
 		return () => (alive = false);
@@ -131,7 +135,7 @@
 	$effect(() => {
 		void lines;
 		const observer = new ResizeObserver(() => layoutTick++);
-		observer.observe(win);
+		observer.observe(stage);
 		rows().forEach((el) => observer.observe(el));
 		return () => observer.disconnect();
 	});
@@ -196,9 +200,16 @@
 			anchor = middle(index);
 			focus = view / 2;
 		}
-		const follow = focus - anchor;
-		const ceil = focus - middle(0);
-		const floor = focus - middle(els.length - 1);
+		let follow = focus - anchor;
+		let ceil = focus - middle(0);
+		let floor = focus - middle(els.length - 1);
+		if (style === 'scroll') {
+			const last = els[els.length - 1];
+			const bottom = view - (last.offsetTop + last.offsetHeight);
+			follow = Math.max(follow, bottom);
+			floor = Math.max(floor, bottom);
+			ceil = Math.max(ceil, floor);
+		}
 		const S = browsing === null ? follow : Math.min(ceil, Math.max(floor, browsing));
 		return { S, anchor, follow, floor, ceil };
 	}
@@ -249,7 +260,7 @@
 
 	function run(index: number, style: LyricMode, browsing: number | null) {
 		const els = rows();
-		const view = win.clientHeight;
+		const view = stage.clientHeight;
 		if (!els.length || !view) return;
 
 		const { S, anchor } = layout(els, index, view, browsing, style);
@@ -350,7 +361,8 @@
 			}
 
 			// look: only animate when it actually changes
-			const key = browsing !== null ? 'browsing' : !shown(i) ? 'hidden' : i === index ? 'active' : near ? 'inactive' : 'far';
+			const whole = tops[i] + S >= -4 && tops[i] + h + S <= view + 4;
+			const key = browsing !== null ? (whole ? 'browsing' : 'hidden') : i === index ? 'active' : !shown(i) || !whole ? 'hidden' : near ? 'inactive' : 'far';
 			if (row.look !== key) {
 				const look = key === 'far' ? LOOK.inactive : LOOK[key];
 				const blur = key === 'inactive' ? look.blur : 0;
@@ -431,46 +443,40 @@
 			waves.delete(row);
 		});
 
+	// every style starts and ends at rest, so a hurried wave never jumps
+	const SOFT = { duration: 2, times: [0, 0.5, 1], ease: 'easeInOut' as const };
+	const WAVES = {
+		bounce: { frames: ['translateY(0em)', 'translateY(-0.4em)', 'translateY(0em)'], duration: 1.2, times: [0, 0.35, 1], ease: [[0.3, 0.5, 0.3, 1], [0.4, 0, 0.15, 1]] as [number, number, number, number][] },
+		float: { ...SOFT, frames: ['translateY(0em)', 'translateY(-0.12em)', 'translateY(0em)'] },
+		swell: { ...SOFT, frames: ['scale(1)', 'scale(1.06)', 'scale(1)'] },
+		glow: { ...SOFT, frames: ['translateY(0em)', 'translateY(0em)', 'translateY(0em)'] }
+	};
 	$effect(() => {
+		const { frames, duration, times, ease } = WAVES[lyricAnimation];
 		const row = rows()[current];
 		if (!row || calm()) return;
 		hurry(row);
-		waves.get(row)?.forEach(({ go }) => go.stop()); // only if the same line is activated again within its own wave
+		waves.get(row)?.forEach(({ go }) => go.complete()); // only if the same line is activated again within its own wave
 		const start = performance.now();
-		const running = [...row.querySelectorAll<HTMLElement>('.word')].flatMap((word) => {
+		const running = [...row.querySelectorAll<HTMLElement>('.word:not(.note)')].flatMap((word) => {
 			const delay = Number(word.dataset.delay) / 1000;
 			const glow = word.querySelector('.glow');
 			const at = start + delay * 1000;
 			// a transform string (not `y`) keeps this independent of anything else moving the word
 			const bounce = animate(
 				word,
-				{ transform: ['translateY(0em)', 'translateY(-0.4em)', 'translateY(0em)'] },
-				{ duration: 1.2, delay, times: [0, 0.35, 1], ease: [[0.3, 0.5, 0.3, 1], [0.4, 0, 0.15, 1]] }
+				{ transform: frames },
+				{ duration, delay, times, ease }
 			);
 			if (!glow) return [{ go: bounce, at }];
 			return [
 				{ go: bounce, at },
-				{ go: animate(glow, { opacity: [0, 1, 0] }, { duration: 1.4, delay, times: [0, 0.35, 1], ease: 'easeOut' }), at }
+				{ go: animate(glow, { opacity: [0, 1, 0] }, { duration: duration + 0.2, delay, times, ease: 'easeInOut' }), at }
 			];
 		});
 		waves.set(row, running);
 	});
 	$effect(() => () => waves.forEach((list) => list.forEach(({ go }) => go.cancel())));
-
-	// the ♪ bobs while the song plays, and eases back to rest when it stops
-	$effect(() => {
-		const note = rows()[current]?.querySelector<HTMLElement>('.note');
-		if (!note || !playing || calm()) return;
-		const bob = animate(
-			note,
-			{ transform: ['translateY(0px)', 'translateY(-8px)', 'translateY(0px)'] },
-			{ duration: 1.4, repeat: Infinity, ease: 'easeInOut' }
-		);
-		return () => {
-			bob.stop();
-			animate(note, { transform: 'translateY(0px)' }, { duration: 0.25, ease: 'easeOut' });
-		};
-	});
 
 	// romaji and translation rows grow and shrink in place instead of popping in
 	// (`transition:` always reports "both", so this is wired up as separate in: and out:)
@@ -481,7 +487,6 @@
 		const gap = parseFloat(getComputedStyle(node).marginTop) || 0;
 		// write after every row has been measured, so the page is laid out once, not once per row
 		queueMicrotask(() => {
-			node.style.overflow = 'hidden';
 			if (open) Object.assign(node.style, { height: '0px', marginTop: '0px', opacity: '0' });
 			const go = animate(
 				node,
@@ -518,7 +523,7 @@
 	function scrollLines(delta: number) {
 		const els = rows();
 		if (!els.length) return;
-		const { follow, floor, ceil } = layout(els, active, win.clientHeight, null, 'scroll');
+		const { follow, floor, ceil } = layout(els, active, stage.clientHeight, null, 'scroll');
 		manual = Math.max(floor, Math.min(ceil, (manual ?? follow) - delta));
 		rest();
 	}
@@ -549,53 +554,51 @@
 
 {#snippet boxes(text: string, start: number, on: boolean)}
 	{@const list = words(text)}
-	{#each list as word, w (w)}<span class="word" data-delay={delay(w, list.length, start)}>{word.text}{#if on}<span class="glow" aria-hidden="true">{word.text}</span>{/if}</span>{word.space ? ' ' : ''}{/each}
+	{#each list as word, w (w)}<span class="word" class:note={isNote(word.text)} data-delay={delay(w, list.length, start)}>{word.text}{#if on}<span class="glow" aria-hidden="true">{word.text}</span>{/if}</span>{word.space ? ' ' : ''}{/each}
 {/snippet}
 
 <svelte:window onpointermove={pointermove} onpointerup={pointerend} onpointercancel={pointerend} />
 
 <main
-	id="stage"
+	class="lyric-container"
 	bind:this={stage}
 	data-mode={lyricMode}
+	style:width={`${width}%`}
 	onpointerdown={pointerdown}
 >
-	<div id="window" bind:this={win}>
-		<div id="lyric-container" style:max-width={`${width}%`}>
-			<div class="track" bind:this={track}>
+	<div class="track" bind:this={track}>
 				{#each lines as line, i (i)}
 					{@const lit = i === current || i === before}
-					{@const romanized = showRoma && !!line.roma}
+					{@const text = line.text?.trim() ? line.text : (line.words?.map((w) => w.text).join('') ?? '')}
+					{@const rest = isNote(text)}
+					{@const romanized = !rest && showRoma && !!line.roma}
 					<div class="line" class:romanized class:past-blank={manual === null && i < cutoff}>
-						<div class="ink">
 							{#if romanized}
 								<p class="sub roma" in:reveal={{ open: true }} out:reveal={{ open: false }}>{@render boxes(line.roma ?? '', 80, lit)}</p>
 							{/if}
 							<p class="text">
-								{#if line.words?.length}
+								{#if rest}
+									<span class="word note" data-delay={delay(0, 1)} role="img" aria-label="Instrumental">♪</span>
+								{:else if karaoke && line.words?.length}
 									{@const timed = timedTokens(line.words)}
 									{#each timed as token, k (k)}
 										{#if token.word}
 											<span
 												class="word"
 												class:unsung={i === current && elapsedMs < token.t}
+												class:note={isNote(token.text)}
 												data-delay={delay(k, timed.length, romanized ? 80 + ROW : 80)}
 											>{token.text}{#if lit}<span class="glow" aria-hidden="true">{token.text}</span>{/if}</span>
 										{:else}{token.text}{/if}
 									{/each}
-								{:else if line.text?.trim()}
-									{@render boxes(line.text, romanized ? 80 + ROW : 80, lit)}
 								{:else}
-									<span class="word note" data-delay={delay(0, 1)} role="img" aria-label="Instrumental">♪{#if lit}<span class="glow" aria-hidden="true">♪</span>{/if}</span>
+									{@render boxes(text, romanized ? 80 + ROW : 80, lit)}
 								{/if}
 							</p>
-							{#if showTr && line.tr}
+							{#if !rest && showTr && line.tr}
 								<p class="sub tr" in:reveal={{ open: true }} out:reveal={{ open: false }}>{@render boxes(line.tr, 80 + ROW * (romanized ? 2 : 1), lit)}</p>
 							{/if}
-						</div>
 					</div>
 				{/each}
-			</div>
-		</div>
 	</div>
 </main>

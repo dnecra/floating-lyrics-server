@@ -1,3 +1,4 @@
+import { SCROLL_LEAD_MS, WORD_LEAD_MS } from './timing';
 import { lyricsToLines } from './lrc';
 import { seedFromPixels } from './theme.svelte';
 import type { Line } from './types';
@@ -369,8 +370,8 @@ class LyricsConnection {
 		const ms = value * 1000;
 		const nextLine = this.lines[this.active + 1]?.t ?? Infinity;
 		// word-synced lines also need a tick at each word boundary
-		const nextWord = this.lines[this.active]?.words?.find((word) => word.t > ms)?.t ?? Infinity;
-		const wait = Math.min(nextLine - ms, nextWord - ms, 1000 - (ms % 1000));
+		const nextWord = this.lines[this.active]?.words?.find((word) => word.t - WORD_LEAD_MS > ms)?.t ?? Infinity;
+		const wait = Math.min(nextLine - SCROLL_LEAD_MS - ms, nextWord - WORD_LEAD_MS - ms, 1000 - (ms % 1000));
 		this.#clock = setTimeout(this.#tick, Math.max(10, wait) + 1);
 	};
 
@@ -389,7 +390,7 @@ class LyricsConnection {
 	};
 
 	#syncActive(seconds: number): void {
-		const ms = seconds * 1000;
+		const ms = seconds * 1000 + SCROLL_LEAD_MS;
 		const lines = this.lines;
 		let low = 0;
 		let high = lines.length - 1;

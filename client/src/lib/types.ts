@@ -14,6 +14,7 @@ export type Line = {
 	injected?: 'leading' | 'mid' | 'trailing';
 };
 
+export type LyricAnimation = 'bounce' | 'float' | 'swell' | 'glow';
 export type Place = 'left' | 'middle' | 'right';
 /** scroll: a window of lines · single: the active line · double: previous + active · triple: previous + active + next */
 export type LyricMode = 'scroll' | 'single' | 'double' | 'triple';

@@ -1,6 +1,6 @@
 import { clampZoom } from './font-size';
 import { readStoredJson, writeStoredJson } from './storage';
-import type { BackgroundPreset, ColorTheme, FontWeightPreset, LyricMode, Place, RomanizationMode } from './types';
+import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, LyricMode, Place, RomanizationMode } from './types';
 
 /**
  * Scroller settings, persisted under their own key. The full player and the
@@ -19,6 +19,7 @@ export const ROMANIZATION_MODES: RomanizationMode[] = ['both', 'romanized', 'tra
 export const FONT_WEIGHT_PRESETS: FontWeightPreset[] = ['thin', 'regular', 'bold'];
 export const BACKGROUND_PRESETS: BackgroundPreset[] = ['none', 'solid'];
 export const COLOR_THEMES: ColorTheme[] = ['white', 'rose', 'amber', 'mint', 'sky', 'violet', 'dynamic'];
+export const LYRIC_ANIMATIONS: LyricAnimation[] = ['bounce', 'float', 'swell', 'glow'];
 export const LYRIC_MODES: LyricMode[] = ['scroll', 'single', 'double', 'triple'];
 
 type SavedSettings = {
@@ -30,6 +31,8 @@ type SavedSettings = {
 	colorTheme?: ColorTheme;
 	width?: number;
 	zoom?: number;
+	karaoke?: boolean;
+	lyricAnimation?: LyricAnimation;
 };
 
 export function nextInCycle<T>(list: T[], value: T): T {
@@ -45,6 +48,8 @@ class ScrollerSettings {
 	lyricMode = $state<LyricMode>('scroll');
 	width = $state(90);
 	zoom = $state(1);
+	karaoke = $state(true);
+	lyricAnimation = $state<LyricAnimation>('bounce');
 
 	private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -69,7 +74,11 @@ class ScrollerSettings {
 		if (LYRIC_MODES.includes(saved.lyricMode as LyricMode)) {
 			this.lyricMode = saved.lyricMode as LyricMode;
 		}
-		if (Number.isFinite(saved.width)) this.width = Math.min(98, Math.max(25, Number(saved.width)));
+		if (typeof saved.karaoke === 'boolean') this.karaoke = saved.karaoke;
+		if (LYRIC_ANIMATIONS.includes(saved.lyricAnimation as LyricAnimation)) {
+			this.lyricAnimation = saved.lyricAnimation as LyricAnimation;
+		}
+		if (Number.isFinite(saved.width)) this.width = Math.min(98, Math.max(10, Number(saved.width)));
 		if (Number.isFinite(saved.zoom)) this.zoom = clampZoom(Number(saved.zoom));
 	}
 
@@ -82,7 +91,9 @@ class ScrollerSettings {
 			lyricMode: this.lyricMode,
 			colorTheme: this.colorTheme,
 			width: this.width,
-			zoom: this.zoom
+			zoom: this.zoom,
+			karaoke: this.karaoke,
+			lyricAnimation: this.lyricAnimation
 		};
 		writeStoredJson(STORAGE_KEY, snapshot);
 	}

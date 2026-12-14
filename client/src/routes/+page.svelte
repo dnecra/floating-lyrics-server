@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
+	import AmbientBg from '#lib/ambient-bg.svelte';
 	import DebugPanel from '#lib/DebugPanel.svelte';
 	import SongInfo from '#lib/SongInfo.svelte';
 	import LyricControl from '#lib/LyricControl.svelte';
@@ -52,6 +53,10 @@
 			: -1
 	);
 
+	const hasSubs = $derived(lines.some((line) => line.roma || line.tr));
+
+	const hasWords = $derived(lines.some((line) => line.words?.length));
+
 	// Persist settings, debounced: zoom and width change rapidly.
 	$effect(() => {
 		settings.romanizationMode;
@@ -62,17 +67,21 @@
 		settings.colorTheme;
 		settings.width;
 		settings.zoom;
+		settings.karaoke;
+		settings.lyricAnimation;
 		untrack(() => settings.scheduleSave());
 	});
 </script>
 
 <svelte:head><title>Lyric scroller</title></svelte:head>
 
+<AmbientBg color={colors.bg} accent={colors.ink} />
+
 <div
-	class="app"
+	class="window"
+	data-mode={settings.lyricMode}
 	data-pos={settings.position}
 	data-bg={settings.backgroundPreset}
-	data-controls={controlsOpen}
 	style:--z={settings.zoom}
 	style:--line-weight={weight.main}
 	style:--line-translation-weight={weight.translation}
@@ -89,6 +98,8 @@
 			{showRoma}
 			{showTr}
 			{cutoff}
+			karaoke={settings.karaoke}
+			lyricAnimation={settings.lyricAnimation}
 			elapsed={server.elapsed}
 			zoom={settings.zoom}
 			place={settings.position}
@@ -97,19 +108,20 @@
 		/>
 	{/key}
 
-	<footer class="dock">
 		<SongInfo place={settings.position} width={settings.width} away={controlsOpen} />
 
 		<LyricControl
 			bind:visible={controlsOpen}
+			{hasSubs}
+			{hasWords}
+			bind:karaoke={settings.karaoke}
+			bind:lyricAnimation={settings.lyricAnimation}
 			bind:romanizationMode={settings.romanizationMode}
 			bind:fontWeightPreset={settings.fontWeightPreset}
 			bind:backgroundPreset={settings.backgroundPreset}
 			bind:place={settings.position}
 			bind:lyricMode={settings.lyricMode}
 			bind:colorTheme={settings.colorTheme}
-			bind:zoom={settings.zoom}
 			bind:width={settings.width}
 		/>
-	</footer>
 </div>

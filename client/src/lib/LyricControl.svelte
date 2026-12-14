@@ -1,9 +1,8 @@
 <script lang="ts">
 	import { animate, stagger } from 'motion';
 	import { onMount } from 'svelte';
-	import { clampZoom, FONT_ZOOM_MAX, FONT_ZOOM_MIN, FONT_ZOOM_STEP } from './font-size';
-	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, LYRIC_MODES, nextInCycle, ROMANIZATION_MODES } from './settings.svelte';
-	import type { BackgroundPreset, ColorTheme, FontWeightPreset, LyricMode, Place, RomanizationMode } from './types';
+	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, LYRIC_ANIMATIONS, LYRIC_MODES, nextInCycle, ROMANIZATION_MODES } from './settings.svelte';
+	import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, LyricMode, Place, RomanizationMode } from './types';
 
 	type Props = {
 		romanizationMode?: RomanizationMode;
@@ -12,10 +11,13 @@
 		place?: Place;
 		lyricMode?: LyricMode;
 		colorTheme?: ColorTheme;
-		zoom?: number;
 		width?: number;
 		/** Whether the controls are up. The page uses it to move the song info out of the way. */
 		visible?: boolean;
+		hasSubs?: boolean;
+		hasWords?: boolean;
+		karaoke?: boolean;
+		lyricAnimation?: LyricAnimation;
 	};
 
 	let {
@@ -25,17 +27,19 @@
 		colorTheme = $bindable<ColorTheme>('dynamic'),
 		place = $bindable<Place>('middle'),
 		lyricMode = $bindable<LyricMode>('scroll'),
-		zoom = $bindable(1),
 		width = $bindable(90),
-		visible = $bindable(false)
+		visible = $bindable(false),
+		hasSubs = false,
+		hasWords = false,
+		karaoke = $bindable(true),
+		lyricAnimation = $bindable<LyricAnimation>('bounce')
 	}: Props = $props();
 
 	// Width is a percentage of the stage, matching the legacy
 	// --lyrics-min-width / --lyrics-max-width range.
-	const MIN = 25;
+	const MIN = 10;
 	const MAX = 98;
 	const IDLE_TOUCH = 4000; // touch has no hover: the controls go away after this long without a touch
-	const EDGE = 56; // #lyric-container has 28px of padding on each side
 	const PLACES: Place[] = ['left', 'middle', 'right'];
 	const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -54,21 +58,18 @@
 	function cyclePlace() {
 		place = PLACES[(PLACES.indexOf(place) + 1) % PLACES.length];
 	}
-	function resize(d: number) {
-		zoom = clampZoom(zoom + d);
-	}
 	function clampWidth(value: number, max = MAX) {
 		return Math.round(Math.min(max, Math.max(MIN, value)));
 	}
 
 	let bar: HTMLElement;
-	let widthEl: HTMLElement;
+	let dragging = $state(false);
 	let inside = false; // a mouse or pen is somewhere over the page
 	let hasFocus = false; // keyboard focus is on a control
 	let hideTimer: ReturnType<typeof setTimeout> | undefined;
 	let wasShown = false;
 	let reveal = 0; // which button reveal is the latest
-	let drag: { id: number; side: 'start' | 'end'; box: DOMRect; x: number } | null = null;
+	let drag: { id: number; side: string; left: number; size: number; x: number } | null = null;
 	let frame = 0;
 
 	function show() {
@@ -157,16 +158,17 @@
 		wasShown = on;
 	});
 
-	// Width dragging: the handle marks the edge of the lyric width, so the
-	// pointer distance (plus the container padding) is the new width.
-	function startDrag(e: PointerEvent, side: 'start' | 'end') {
+	// Drag an edge of the lyric column sideways. Width is a share of the window's inner width.
+	function startDrag(e: PointerEvent, side: string) {
 		if (e.pointerType === 'mouse' && e.button !== 0) return;
-		// the handle row does not move while dragging, so measure it only once
-		drag = { id: e.pointerId, side, box: widthEl.getBoundingClientRect(), x: e.clientX };
+		const frameEl = (e.currentTarget as HTMLElement).closest('.window') as HTMLElement;
+		const pad = parseFloat(getComputedStyle(frameEl).paddingLeft);
+		const r = frameEl.getBoundingClientRect();
+		drag = { id: e.pointerId, side, left: r.left + pad, size: r.width - 2 * pad, x: e.clientX };
+		dragging = true;
 		e.preventDefault();
 		show();
 	}
-	// pointers can report faster than the screen draws: apply once per frame
 	function moveDrag(e: PointerEvent) {
 		if (!drag || e.pointerId !== drag.id) return;
 		drag.x = e.clientX;
@@ -175,36 +177,27 @@
 	function applyDrag() {
 		frame = 0;
 		if (!drag) return;
-		const { box: r, x, side } = drag;
-		let px: number;
-		if (place === 'left') px = x - r.left;
-		else if (place === 'right') px = r.right - x;
-		else px = side === 'start' ? 2 * (r.left + r.width / 2 - x) : 2 * (x - (r.left + r.width / 2));
-		const max = Math.min(MAX, ((r.width + EDGE) / r.width) * 100);
-		// not rounded, so the edge follows the pointer instead of stepping
-		width = Math.min(max, Math.max(MIN, ((px + EDGE) / r.width) * 100));
+		const { x, left, size, side } = drag;
+		const center = left + size / 2;
+		const px = place === 'left' ? x - left : place === 'right' ? left + size - x : 2 * (side === 'start' ? center - x : x - center);
+		width = Math.min(MAX, Math.max(MIN, (px / size) * 100));
 	}
 	function endDrag(e: PointerEvent) {
 		if (drag?.id !== e.pointerId) return;
 		cancelAnimationFrame(frame);
 		applyDrag();
 		drag = null;
+		dragging = false;
 		if (e.pointerType === 'touch') hideSoon(IDLE_TOUCH);
 		else hideSoon();
 	}
 	function nudge(e: KeyboardEvent) {
 		const step = e.shiftKey ? 4 : 1;
-		if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-			width = clampWidth(width - step);
-		} else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-			width = clampWidth(width + step);
-		} else if (e.key === 'Home') {
-			width = MIN;
-		} else if (e.key === 'End') {
-			width = MAX;
-		} else {
-			return;
-		}
+		if (e.key === 'ArrowUp' || e.key === 'ArrowRight') width = clampWidth(width + step);
+		else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') width = clampWidth(width - step);
+		else if (e.key === 'Home') width = MIN;
+		else if (e.key === 'End') width = MAX;
+		else return;
 		e.preventDefault();
 	}
 </script>
@@ -222,6 +215,7 @@
 	class="lyric-control"
 	bind:this={bar}
 	data-visible={visible}
+	data-dragging={dragging}
 	data-pos={place}
 	role="toolbar"
 	tabindex="-1"
@@ -236,8 +230,6 @@
 		hideSoon();
 	}}
 >
-	<div class="controls">
-		<div class="rail" role="group" aria-label="Display controls">
 			<button class="ctl-item" type="button" onclick={cyclePlace} aria-label={`Lyrics position: ${place}`}>
 				<svg viewBox="0 0 16 16" aria-hidden="true">
 					<rect x={aligns[0]} y="3" width="10" height="1.8" rx="0.9" fill="currentColor" />
@@ -262,6 +254,19 @@
 				<span class="label">Lyric mode · {lyricMode}</span>
 			</button>
 
+			{#if hasWords}
+			<button class="ctl-item" class:on={karaoke} type="button" onclick={() => (karaoke = !karaoke)} aria-pressed={karaoke} aria-label="Karaoke word sync">
+				<span class="glyph" aria-hidden="true">K</span>
+				<span class="label">Karaoke · {karaoke ? 'on' : 'off'}</span>
+			</button>
+			{/if}
+
+			<button class="ctl-item" type="button" onclick={() => (lyricAnimation = nextInCycle(LYRIC_ANIMATIONS, lyricAnimation))} aria-label={`Animation: ${lyricAnimation}`}>
+				<span class="glyph" aria-hidden="true">✦</span>
+				<span class="label">Animation · {lyricAnimation}</span>
+			</button>
+
+			{#if hasSubs}
 			<button
 				class="ctl-item"
 				class:on={romanizationMode !== 'off'}
@@ -273,6 +278,7 @@
 				<span class="glyph" aria-hidden="true">Aa</span>
 				<span class="label">Subtitles · {romanizationMode}</span>
 			</button>
+			{/if}
 
 			<button
 				class="ctl-item"
@@ -309,88 +315,43 @@
 				<span class="label">Background · {backgroundPreset}</span>
 			</button>
 
-			<button class="ctl-item" type="button" onclick={() => resize(-FONT_ZOOM_STEP)} aria-label="Smaller text" disabled={zoom <= FONT_ZOOM_MIN}>
-				<span class="glyph" aria-hidden="true">A−</span>
-				<span class="label">Smaller</span>
-			</button>
+</div>
 
-			<button class="ctl-item" type="button" onclick={() => resize(FONT_ZOOM_STEP)} aria-label="Larger text" disabled={zoom >= FONT_ZOOM_MAX}>
-				<span class="glyph" aria-hidden="true">A+</span>
-				<span class="label">Larger</span>
-			</button>
-		</div>
-
-		<div class="width" bind:this={widthEl} data-side={place} style:--lyrics-width={`${width}%`} role="group" aria-label="Lyrics width">
-			<div class="width-line" aria-hidden="true"></div>
-			{#if place !== 'left'}
-				<button
-					class="width-handle start"
-					type="button"
-					aria-label="Resize lyrics width"
-					title={`Lyrics width · ${Math.round(width)}%`}
-					onpointerdown={(e) => startDrag(e, 'start')}
-					onkeydown={nudge}
-				></button>
-			{/if}
-			{#if place !== 'right'}
-				<button
-					class="width-handle end"
-					type="button"
-					aria-label="Resize lyrics width"
-					title={`Lyrics width · ${Math.round(width)}%`}
-					onpointerdown={(e) => startDrag(e, 'end')}
-					onkeydown={nudge}
-				></button>
-			{/if}
-		</div>
-	</div>
+<!-- lies over the lyric column; its edges are the drag handles -->
+<div class="width-guide" data-visible={visible} style:width={`${width}%`} role="group" aria-label="Lyrics width">
+	{#each place === 'left' ? ['end'] : place === 'right' ? ['start'] : ['start', 'end'] as side (side)}
+		<button
+			class={`edge ${side}`}
+			type="button"
+			aria-label={`Lyrics width, ${Math.round(width)}%`}
+			onpointerdown={(e) => startDrag(e, side)}
+			onkeydown={nudge}
+			onfocus={(e) => {
+				hasFocus = e.currentTarget.matches(':focus-visible');
+				if (hasFocus) show();
+			}}
+			onblur={() => {
+				hasFocus = false;
+				hideSoon();
+			}}
+		></button>
+	{/each}
 </div>
 
 <style>
 	.lyric-control {
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: var(--dock-bottom, 16px); /* the same line the song info sits on */
 		z-index: 20;
 		display: flex;
 		justify-content: center;
-		pointer-events: none;
-	}
-	.lyric-control[data-visible='false'] {
-		opacity: 0;
-	}
-	.lyric-control[data-visible='false'],
-	.lyric-control[data-visible='false'] .rail,
-	.lyric-control[data-visible='false'] .width-handle {
-		pointer-events: none;
-	}
-
-	.controls {
-		display: flex;
-		flex-direction: column;
-		align-items: stretch;
-		gap: 12px;
-		width: 100%;
-		padding: 0 28px;
-		pointer-events: none;
-	}
-
-	/* Buttons follow the lyric side; centered lyrics keep a centered row. */
-	.rail {
-		pointer-events: auto;
-		display: flex;
 		align-items: center;
-		justify-content: center;
-		flex-wrap: wrap;
 		gap: 8px;
+		pointer-events: none;
 	}
-	.lyric-control[data-pos='left'] .rail {
-		justify-content: flex-start;
-	}
-	.lyric-control[data-pos='right'] .rail {
-		justify-content: flex-end;
-	}
+	.lyric-control[data-pos='left'] { justify-content: flex-start; }
+	.lyric-control[data-pos='right'] { justify-content: flex-end; }
+	.lyric-control[data-visible='false'] { opacity: 0; }
+	.lyric-control[data-dragging='true'] { visibility: hidden; }
+	.lyric-control[data-visible='true'] .ctl-item { pointer-events: auto; }
 
 	.ctl-item {
 		position: relative;
@@ -398,8 +359,8 @@
 		align-items: center;
 		justify-content: center;
 		flex: 0 0 auto;
-		width: clamp(32px, 2.2vw, 40px);
-		height: clamp(32px, 2.2vw, 40px);
+		width: var(--dock-h);
+		height: var(--dock-h);
 		padding: 0;
 		border-radius: 50%;
 		border: 1px solid rgba(255, 255, 255, 0.16);
@@ -489,73 +450,43 @@
 		transform: translateX(-50%) translateY(0);
 	}
 
-	/* Width line: spans from the lyric corner to the current width edge. */
-	.width {
-		--line-w: min(calc(var(--lyrics-width, 90%) - 56px), 100%);
-		position: relative;
-		height: 14px;
-	}
-	.width-line {
-		position: absolute;
-		top: 50%;
-		width: var(--line-w);
-		height: 1px;
-		background: rgba(210, 210, 210, 0.35);
-		transform: translateY(-50%);
+	/* width guide: a vertical line on each outer edge, dragged sideways */
+	.width-guide {
+		z-index: 10;
 		pointer-events: none;
+		transition: opacity 0.2s;
 	}
-	.width[data-side='left'] .width-line {
-		left: 0;
-	}
-	.width[data-side='right'] .width-line {
-		right: 0;
-	}
-	.width[data-side='middle'] .width-line {
-		left: 50%;
-		transform: translate(-50%, -50%);
-	}
-
-	.width-handle {
+	.width-guide[data-visible='false'] { opacity: 0; }
+	.edge {
 		position: absolute;
-		top: 50%;
-		width: 12px;
-		height: 12px;
+		top: 0;
+		bottom: 0;
+		width: 20px;
 		padding: 0;
-		transform: translate(-50%, -50%);
-		border-radius: 999px;
-		background: rgba(235, 235, 235, 0.9);
-		border: 1px solid rgba(130, 130, 130, 0.8);
-		box-shadow:
-			0 0 0 1px rgba(0, 0, 0, 0.18),
-			0 2px 8px rgba(0, 0, 0, 0.28);
+		border: 0;
+		background: none;
 		cursor: ew-resize;
-		pointer-events: auto;
 		touch-action: none;
-		-webkit-tap-highlight-color: transparent;
+		pointer-events: auto;
 	}
-	.width-handle:focus-visible {
-		outline: 2px solid rgba(255, 255, 255, 0.7);
-		outline-offset: 2px;
+	.width-guide[data-visible='false'] .edge { pointer-events: none; }
+	.edge.start { left: -10px; }
+	.edge.end { right: -10px; }
+	.edge::before,
+	.edge::after {
+		content: '';
+		position: absolute;
+		left: 50%;
+		translate: -50% 0;
+		border-radius: 6px;
 	}
-	.width[data-side='left'] .width-handle.end {
-		left: var(--line-w);
-	}
-	.width[data-side='right'] .width-handle.start {
-		left: calc(100% - var(--line-w));
-	}
-	.width[data-side='middle'] .width-handle.start {
-		left: calc(50% - var(--line-w) * 0.5);
-	}
-	.width[data-side='middle'] .width-handle.end {
-		left: calc(50% + var(--line-w) * 0.5);
-	}
+	.edge::before { top: 0; bottom: 0; width: 1px; background: rgba(255, 255, 255, 0.3); }
+	.edge::after { top: calc(50% - 18px); width: 6px; height: 36px; background: rgba(235, 235, 235, 0.9); }
+	.edge:focus-visible::after { outline: 2px solid #fff; outline-offset: 2px; }
 
 	@media (max-width: 640px) {
-		.controls {
-			gap: 10px;
-		}
-		.rail {
-			gap: 6px;
+		.lyric-control {
+			gap: 4px;
 		}
 		.label {
 			display: none;

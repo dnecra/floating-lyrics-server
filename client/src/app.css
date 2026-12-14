@@ -1,5 +1,5 @@
 :root {
-	--bg: #000000;
+	--bg: #050505;
 	--ink: #ffffff;
 	--text-bg: rgba(18, 18, 18, 1);
 	--text-bg-inset: 0.15em;
@@ -48,7 +48,8 @@
 }
 
 * { box-sizing: border-box; margin: 0; }
-html, body { height: 100%; overflow: hidden; background: var(--bg); }
+html, body { height: 100%; overflow: hidden; }
+html { background: var(--bg); } /* not on body: it would cover the ambient layer */
 body {
 	color: var(--ink);
 	font-family: 'Inter Tight Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -57,59 +58,32 @@ body {
 	user-select: none;
 	-webkit-user-select: none;
 }
-.app { color: var(--ink); position: relative; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
-
-/* ---- lyric container ------------------------------------------------- */
-
-/* The stage is the area above the dock; the lyrics live in #window at its bottom edge.
-   In scroll mode the window is a band of --window-lines lines (it shrinks on small screens)
-   and the active line stays in the middle of it; in the fixed modes the window is the whole
-   stage and the last kept line rests on the bottom edge. The window fades at the top, and at
-   both ends for the scroll band. The stage only adds a wider fade at the bottom of the scroll
-   band while the controls are up, so they never sit on top of lyrics. */
-@property --fade-bottom { syntax: '<length>'; inherits: true; initial-value: 0px; }
-#stage {
-	flex: 1; min-height: 0; overflow: hidden; position: relative; touch-action: none;
-	display: flex; flex-direction: column; justify-content: flex-end;
-	-webkit-mask-image: linear-gradient(#000 calc(100% - var(--fade-bottom)), transparent);
-	mask-image: linear-gradient(#000 calc(100% - var(--fade-bottom)), transparent);
-	--fade-bottom: 0px;
+/* ---- layout ----------------------------------------------------------
+   .window is a two-row grid: lyrics on top; song info and controls share the bottom cell. */
+.window {
+	--dock-h: clamp(30px, 1.6vw, 40px); /* song info, cover and buttons */
 	--lyric-window: calc(var(--lyric-size) * var(--z, 1) * var(--window-lines));
-	transition: --fade-bottom 0.22s ease;
+	position: relative; height: 100%; overflow: hidden; color: var(--ink); text-align: center;
+	display: grid; grid-template: minmax(0, 1fr) var(--dock-h) / minmax(0, 1fr);
+	row-gap: 24px; padding: 28px;
 }
-/* Only the scroll band can spare room at its bottom: the fixed modes rest on
-   the bottom edge, so they are never faded for the controls. */
-.app[data-controls='true'] #stage[data-mode='scroll'] { --fade-bottom: 88px; }
-@media (prefers-reduced-motion: reduce) { #stage { transition: none; } }
+.window[data-pos='left'] { text-align: left; }
+.window[data-pos='right'] { text-align: right; }
 
-/* The fixed modes anchor their last kept line on the bottom edge, so only the
-   top fades. The scroll band keeps a fade at both ends around its middle line. */
-#window {
-	position: relative; overflow: hidden; min-height: 0; flex: 1 1 0;
-	-webkit-mask-image: linear-gradient(transparent, #000 22%);
-	mask-image: linear-gradient(transparent, #000 22%);
+/* the lyric column, and the width guide laid exactly over it */
+.window > .lyric-container,
+.window > .width-guide {
+	grid-area: 1 / 1; position: relative; justify-self: center;
+	height: 100%; min-height: 0; min-width: min(160px, 100%);
 }
-#stage[data-mode='scroll'] #window {
-	flex: 0 1 var(--lyric-window);
-	-webkit-mask-image: linear-gradient(transparent, #000 22%, #000 78%, transparent);
-	mask-image: linear-gradient(transparent, #000 22%, #000 78%, transparent);
-}
+.window[data-pos='left'] > :is(.lyric-container, .width-guide) { justify-self: start; }
+.window[data-pos='right'] > :is(.lyric-container, .width-guide) { justify-self: end; }
+/* scroll mode is a band of lines at the bottom of the row */
+.window[data-mode='scroll'] > :is(.lyric-container, .width-guide) { align-self: end; max-height: var(--lyric-window); }
+.lyric-container { touch-action: none; }
 
-/* ---- dock: song info and lyric controls share this one slot ----------- */
-
-.dock {
-	/* Match the 28px side padding used by the lyric container and song info,
-	   so the gap under the dock is even with the gaps at the sides. */
-	--dock-bottom: 28px;
-	position: relative; flex: none; z-index: 20;
-	padding-bottom: var(--dock-bottom);
-}
-#lyric-container {
-	position: relative; height: 100%; max-width: 90%; margin: 0 auto;
-	padding: 0 28px; text-align: center; --o: center;
-}
-.app[data-pos='left'] #lyric-container { margin: 0; text-align: left; --o: left; }
-.app[data-pos='right'] #lyric-container { margin: 0 0 0 auto; text-align: right; --o: right; }
+.window > .song-info,
+.window > .lyric-control { grid-area: 2 / 1; align-self: center; height: var(--dock-h); }
 
 /* ---- lyric line ------------------------------------------------------ */
 
@@ -130,7 +104,7 @@ body {
 .line.near { will-change: transform; }
 /* more than a screen away: keep its place in the layout, but don't paint it */
 .line:not(.near) { visibility: hidden; }
-.ink { display: flex; flex-direction: column; gap: var(--subline-gap); }
+.line { display: flex; flex-direction: column; gap: var(--subline-gap); }
 
 .text { font-size: inherit; font-weight: inherit; line-height: inherit; text-wrap: balance; }
 
@@ -185,10 +159,14 @@ body {
    split on whitespace, so there is no extra glue padding between characters. */
 .sub .word::before { top: 0.05em; bottom: 0.04em; }
 
-/* text background: off, or the color theme's (set on .app by the page) */
-.app[data-bg='none'] .word::before { opacity: 0; }
+/* a long single word must wrap, or it spills right and loses centre/right alignment */
+.line .word { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+.line .word.note { font-size: 0.5em; }
+
+/* text background: off, or the color theme's (set on .window by the page) */
+.window[data-bg='none'] .word::before { opacity: 0; }
 
 /* blank-line cutoff: lines before the latest blank fade out over 2s.
-   On .ink, because Lyrics.svelte animates the opacity of .line itself. */
-.ink { transition: opacity 0.3s ease; }
-.line.past-blank .ink { opacity: 0; transition-duration: 2s; }
+   On the line's rows, because Lyrics.svelte animates the opacity of .line itself. */
+.line > * { transition: opacity 0.3s ease; }
+.line.past-blank > * { opacity: 0; transition-duration: 2s; }

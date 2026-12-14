@@ -8,6 +8,30 @@
 
 	let failed = $state('');
 	const cover = $derived(server.coverSrc);
+
+	// scrolls the text back and forth, only when it doesn't fit on its one line
+	function marquee(node: HTMLElement) {
+		const run = node.firstElementChild as HTMLElement;
+		let move: Animation | undefined;
+		const observer = new ResizeObserver(() => {
+			move?.cancel();
+			const extra = run.offsetWidth - node.clientWidth;
+			if (extra <= 1 || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+			const end = `translateX(${-extra}px)`;
+			move = run.animate(
+				[{ transform: 'none' }, { transform: 'none', offset: 0.15 }, { transform: end, offset: 0.85 }, { transform: end }],
+				{ duration: Math.max(5000, extra * 45), iterations: Infinity, direction: 'alternate' }
+			);
+		});
+		observer.observe(node);
+		observer.observe(run);
+		return {
+			destroy() {
+				observer.disconnect();
+				move?.cancel();
+			}
+		};
+	}
 </script>
 
 {#snippet boxes(text: string)}
@@ -32,9 +56,9 @@
 			{/if}
 		</div>
 		<div class="song-text">
-			<p class="title">{@render boxes(server.song.title)}</p>
+			<p class="title" use:marquee><span class="run">{@render boxes(server.song.title)}</span></p>
 			{#if server.song.artist}
-				<p class="artist">{@render boxes(server.song.artist)}</p>
+				<p class="artist" use:marquee><span class="run">{@render boxes(server.song.artist)}</span></p>
 			{/if}
 		</div>
 	</div>
@@ -48,8 +72,8 @@
 		align-items: center;
 		gap: clamp(16px, 0.833vw, 21px);
 		width: 100%;
-		margin: 0 auto; /* the dock supplies the space under it */
-		padding: 0 28px;
+		min-width: min(160px, 100%);
+		margin: 0 auto;
 		font-weight: 700;
 		line-height: 1.3;
 		/* fades up and out as the controls rise in from below (see LyricControl) */
@@ -88,8 +112,8 @@
 		flex: none;
 		display: grid;
 		place-items: center;
-		width: clamp(25px, 1.302vw, 36px);
-		height: clamp(25px, 1.302vw, 36px);
+		width: var(--dock-h);
+		height: var(--dock-h);
 		font-size: clamp(8px, 0.5vw, 12px);
 		overflow: hidden;
 		border-radius: clamp(3px, 0.156vw, 4px);
@@ -126,9 +150,13 @@
 		white-space: nowrap;
 		margin-top: 0;
 	}
-	.word {
-		max-width: 100%;
-		white-space: normal;
-		overflow-wrap: anywhere;
+	.title,
+	.artist {
+		min-width: 0;
+		overflow: hidden;
+		white-space: nowrap;
+	}
+	.run {
+		display: inline-block;
 	}
 </style>
