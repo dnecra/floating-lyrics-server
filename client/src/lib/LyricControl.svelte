@@ -13,7 +13,7 @@
 		lyricMode?: LyricMode;
 		colorTheme?: ColorTheme;
 		width?: number;
-		/** Whether the controls are up. The page uses it to move the song info out of the way. */
+		/** Whether the button bar is showing. The page uses it to move the song info out of the way. */
 		visible?: boolean;
 		hasSubs?: boolean;
 		hasWords?: boolean;
@@ -64,6 +64,11 @@
 
 	let bar: HTMLElement;
 	let dragging = $state(false);
+	let open = $state(false); // the controls are up (the width guide follows this)
+	// while a width handle is dragged, the bar hands its spot back to the song info
+	$effect.pre(() => {
+		visible = open && !dragging;
+	});
 	let inside = false; // a mouse or pen is somewhere over the page
 	let hasFocus = false; // keyboard focus is on a control
 	let hideTimer: ReturnType<typeof setTimeout> | undefined;
@@ -74,22 +79,48 @@
 
 	function show() {
 		clearTimeout(hideTimer);
-		visible = true;
+		open = true;
 	}
-	function hideSoon(delay = 180) {
+	function hideSoon(delay = 350) {
 		clearTimeout(hideTimer);
 		if (inside || hasFocus || drag) return;
-		hideTimer = setTimeout(() => (visible = false), delay);
+		hideTimer = setTimeout(() => (open = false), delay);
 	}
 
-	// The whole page is the hover area, not any one element: the pointer being
-	// anywhere over the page shows the controls, leaving the page hides them.
+	// The controls open from the lyric region (where the lyrics rest). Once open, the way
+	// down to the buttons counts too, so the pointer can travel there without losing them.
+	const REACH = 24; // px of slack around the region
+	function overRegion(e: PointerEvent): boolean {
+		if (e.target instanceof Element && e.target.closest('.ctl-item, .edge, .lyric-region')) return true;
+		const region = [...document.querySelectorAll<HTMLElement>('.lyric-region')].at(-1);
+		const box = region?.getBoundingClientRect();
+		let area: { left: number; right: number; top: number; bottom: number };
+		if (box && region?.childElementCount) {
+			area = { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
+		} else {
+			// no lyrics to hover: the width guide's area stands in, so the controls stay reachable
+			const guide = document.querySelector('.width-guide');
+			if (!guide) return false;
+			area = guide.getBoundingClientRect();
+		}
+		let { left, right, bottom } = area;
+		if (open) {
+			const items = bar.querySelectorAll('.ctl-item');
+			left = Math.min(left, items[0]?.getBoundingClientRect().left ?? left);
+			right = Math.max(right, items[items.length - 1]?.getBoundingClientRect().right ?? right);
+			bottom = window.innerHeight;
+		}
+		return e.clientX >= left - REACH && e.clientX <= right + REACH && e.clientY >= area.top - REACH && e.clientY <= bottom + REACH;
+	}
+
 	// (phones and tablets with no mouse attached can still report stray mouse events: ignore them)
 	const hovers = (e: PointerEvent) => e.pointerType !== 'touch' && !matchMedia('(any-hover: none)').matches;
 	function pointerSeen(e: PointerEvent) {
-		if (!hovers(e)) return;
-		inside = true;
-		show();
+		if (!hovers(e) || drag) return;
+		if (overRegion(e)) {
+			inside = true;
+			show();
+		} else if (inside) left();
 	}
 	function pointerGone(e: PointerEvent) {
 		if (!hovers(e) || e.relatedTarget) return; // just moving between things on the page
@@ -101,7 +132,7 @@
 	}
 	// a tap brings the controls up for a while
 	function touched(e: PointerEvent) {
-		if (e.pointerType !== 'touch') return;
+		if (e.pointerType !== 'touch' || !overRegion(e)) return;
 		show();
 		hideSoon(IDLE_TOUCH);
 	}
@@ -189,7 +220,10 @@
 		drag = null;
 		dragging = false;
 		if (e.pointerType === 'touch') hideSoon(IDLE_TOUCH);
-		else hideSoon();
+		else {
+			inside = overRegion(e); // the handle may have been let go anywhere
+			hideSoon();
+		}
 	}
 	function nudge(e: KeyboardEvent) {
 		const step = e.shiftKey ? 4 : 1;
@@ -215,7 +249,6 @@
 	class="lyric-control"
 	bind:this={bar}
 	data-visible={visible}
-	data-dragging={dragging}
 	data-pos={place}
 	role="toolbar"
 	tabindex="-1"
@@ -253,14 +286,17 @@
 				<span class="label">Lyric mode · {lyricMode}</span>
 			</button>
 
-			<button class="ctl-item" class:on={karaoke && hasWords} type="button" disabled={!hasWords} onclick={() => (karaoke = !karaoke)} aria-pressed={karaoke && hasWords} aria-label="Karaoke word sync">
-				<span class="glyph" aria-hidden="true">K</span>
-				<span class="label">Karaoke · {!hasWords ? 'unavailable' : karaoke ? 'on' : 'off'}</span>
-			</button>
-
 			<button class="ctl-item" type="button" onclick={() => (lyricAnimation = nextInCycle(LYRIC_ANIMATIONS, lyricAnimation))} aria-label={`Animation: ${lyricAnimation}`}>
 				<span class="glyph" aria-hidden="true">✦</span>
 				<span class="label">Animation · {lyricAnimation}</span>
+			</button>
+
+			<button class="ctl-item" class:on={karaoke && hasWords} type="button" disabled={!hasWords} onclick={() => (karaoke = !karaoke)} aria-pressed={karaoke && hasWords} aria-label="Karaoke word sync">
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round">
+					<rect x="5.75" y="1.6" width="4.5" height="8.2" rx="2.25" />
+					<path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2.2" />
+				</svg>
+				<span class="label">Karaoke · {!hasWords ? 'unavailable' : karaoke ? 'on' : 'off'}</span>
 			</button>
 
 			<button
@@ -318,7 +354,7 @@
 </div>
 
 <!-- lies over the lyric column; its edges are the drag handles -->
-<div class="width-guide" data-visible={visible} style:width={`${width}%`} role="group" aria-label="Lyrics width">
+<div class="width-guide" data-visible={open} style:width={`${width}%`} role="group" aria-label="Lyrics width">
 	{#each place === 'left' ? ['end'] : place === 'right' ? ['start'] : ['start', 'end'] as side (side)}
 		<button
 			class={`edge ${side}`}
@@ -350,7 +386,6 @@
 	.lyric-control[data-pos='left'] { justify-content: flex-start; }
 	.lyric-control[data-pos='right'] { justify-content: flex-end; }
 	.lyric-control[data-visible='false'] { opacity: 0; }
-	.lyric-control[data-dragging='true'] { visibility: hidden; }
 	.lyric-control[data-visible='true'] .ctl-item { pointer-events: auto; }
 
 	.ctl-item {
@@ -454,7 +489,7 @@
 		transform: translateX(-50%) translateY(0);
 	}
 
-	/* width guide: a vertical line on each outer edge, dragged sideways */
+	/* width guide: a dashed line on each outer edge, dragged sideways */
 	.width-guide {
 		z-index: 10;
 		pointer-events: none;
@@ -484,8 +519,14 @@
 		translate: -50% 0;
 		border-radius: 6px;
 	}
-	.edge::before { top: 0; bottom: 0; width: 2px; background: linear-gradient(to top, rgba(255, 255, 255, 0.4) 50%, transparent); }
-	.edge::after { top: calc(50% - 18px); width: 6px; height: 36px; background: rgba(235, 235, 235, 0.9); }
+	.edge::before {
+		top: 0;
+		bottom: 0;
+		width: 1px;
+		background: repeating-linear-gradient(to top, rgba(255, 255, 255, 0.5) 0 5px, transparent 5px 10px);
+		mask-image: linear-gradient(to top, #000 15%, transparent);
+	}
+	.edge::after { top: calc(76% - 18px); width: 6px; height: 36px; background: rgba(235, 235, 235, 0.9); }
 	.edge:focus-visible::after { outline: 2px solid #fff; outline-offset: 2px; }
 
 	@media (max-width: 640px) {

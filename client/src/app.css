@@ -27,8 +27,6 @@
 	--line-translation-weight: 600;
 	--line-original-weight: 200;
 	--line-gap: 8px; /* legacy --lyrics-line-gap, scaled by zoom */
-	/* Scroll mode shows a band this many lyric-size units tall (scaled by zoom, never taller than the page). */
-	--window-lines: 10;
 
 	color-scheme: dark;
 }
@@ -47,6 +45,10 @@
 	}
 }
 
+/* registered, so a new song's lyric colours fade in like the ambient background */
+@property --ink { syntax: '<color>'; inherits: true; initial-value: #ffffff; }
+@property --text-bg { syntax: '<color>'; inherits: true; initial-value: #121212; }
+
 * { box-sizing: border-box; margin: 0; }
 html, body { height: 100%; overflow: hidden; }
 html { background: var(--bg); } /* not on body: it would cover the ambient layer */
@@ -62,24 +64,47 @@ body {
    .window is a two-row grid: lyrics on top; song info and controls share the bottom cell. */
 .window {
 	--dock-h: clamp(30px, 1.6vw, 40px); /* song info, cover and buttons */
-	--lyric-window: calc(var(--lyric-size) * var(--z, 1) * var(--window-lines));
 	position: relative; height: 100%; overflow: hidden; color: var(--ink); text-align: center;
 	display: grid; grid-template: minmax(0, 1fr) var(--dock-h) / minmax(0, 1fr);
 	row-gap: 18px; padding: 21px;
+	transition: --ink 2s ease, --text-bg 2s ease;
 }
 .window[data-pos='left'] { text-align: left; }
 .window[data-pos='right'] { text-align: right; }
 
-/* the lyric column, and the width guide laid exactly over it */
-.window > .lyric-container,
+/* the lyric column, and the width guide laid exactly over it. Each song's column sits in a
+   .deck; during a song change two decks overlap in the same cell. */
+.window > .deck { grid-area: 1 / 1; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-height: 0; }
+.deck > .lyric-container,
 .window > .width-guide {
 	grid-area: 1 / 1; position: relative; justify-self: center;
 	height: 100%; min-height: 0; min-width: min(160px, 100%);
 }
-.window[data-pos='left'] > :is(.lyric-container, .width-guide) { justify-self: start; }
-.window[data-pos='right'] > :is(.lyric-container, .width-guide) { justify-self: end; }
+.window[data-pos='left'] :is(.lyric-container, .width-guide) { justify-self: start; }
+.window[data-pos='right'] :is(.lyric-container, .width-guide) { justify-self: end; }
 .lyric-container { touch-action: none; }
-.window > .width-guide { align-self: end; height: 50vh; max-height: 100%; }
+.window > .width-guide { align-self: end; height: 72vh; max-height: 100%; }
+
+/* scroll mode: feathered top and bottom around its three lines (positions set by Lyrics.svelte) */
+@property --feather-a { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --feather-b { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --feather-c { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --feather-d { syntax: '<length>'; inherits: false; initial-value: 0px; }
+.lyric-container[data-mode='scroll'] {
+	mask-image: linear-gradient(to bottom,
+		transparent var(--feather-a), rgba(0, 0, 0, 0.4) calc(var(--feather-a) + var(--feather-tail, 0px)), #000 var(--feather-b),
+		#000 var(--feather-c), rgba(0, 0, 0, 0.4) calc(var(--feather-d) - var(--feather-tail, 0px)), transparent var(--feather-d));
+	/* tiled sideways and unclipped, so glows that spill past the column are not cut */
+	mask-repeat: repeat-x;
+	mask-clip: no-clip;
+}
+.lyric-container.settled {
+	transition:
+		--feather-a 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+		--feather-b 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+		--feather-c 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+		--feather-d 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+}
 
 .window > .song-info,
 .window > .lyric-control { grid-area: 2 / 1; align-self: center; height: var(--dock-h); }
@@ -88,7 +113,7 @@ body {
 
 /* Lines sit in normal flow, so they can never overlap. Lyrics.svelte moves them
    with a `y` transform only. The block is scaled around the active line when zoom changes. */
-.track { position: relative; }
+.lyric-region { position: relative; }
 
 .line {
 	position: relative;
@@ -105,7 +130,7 @@ body {
 .line:not(.near) { visibility: hidden; }
 .line { display: flex; flex-direction: column; gap: var(--subline-gap); }
 
-.text { font-size: inherit; font-weight: inherit; line-height: inherit; text-wrap: balance; }
+.text { font-size: calc(1em * var(--fit, 1)); font-weight: inherit; line-height: inherit; text-wrap: balance; }
 
 /* romanized + translated rows: italic, sized like the legacy client */
 .sub {
@@ -114,15 +139,15 @@ body {
 	line-height: 1.11;
 }
 /* romaji is the main row of a romanized line and sits above the original */
-.sub.roma { font-size: var(--roma-size); margin-top: 0; }
+.sub.roma { font-size: calc(var(--roma-size) * var(--fit, 1)); margin-top: 0; }
 /* the original non-Latin text under its romaji: half size, thin */
 .line.romanized .text {
-	font-size: 0.5em;
+	font-size: calc(0.5em * var(--fit, 1));
 	font-weight: var(--line-original-weight);
 	line-height: 1.17;
 }
 .sub.tr {
-	font-size: var(--tr-size);
+	font-size: calc(var(--tr-size) * var(--fit, 1));
 	font-weight: var(--line-translation-weight);
 	letter-spacing: 0.01em;
 	color: color-mix(in srgb, currentColor 88%, white 12%);
@@ -136,10 +161,14 @@ body {
 }
 /* word-synced lines: words dim until their timestamp is reached */
 .word {
-	transition: opacity 140ms linear;
+	transition: opacity 420ms ease;
 }
 .word.unsung {
 	opacity: 0.3;
+}
+/* lines not being sung; a little higher, because the whole line is already dimmed */
+.line.unlit .word {
+	opacity: 0.42;
 }
 /* text background, one box per word */
 .word::before {
@@ -158,8 +187,15 @@ body {
    split on whitespace, so there is no extra glue padding between characters. */
 .sub .word::before { top: 0.05em; bottom: 0.04em; }
 
-/* a long single word must wrap, or it spills right and loses centre/right alignment */
-.line .word { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+/* a word never breaks (Lyrics.svelte shrinks a row whose word is too wide); only scripts
+   written without spaces wrap inside a box */
+.line .word.loose { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+/* syllables of one word: kept together, and drawn as one box */
+.joined { white-space: nowrap; }
+.joined .word:not(:first-child), .joined .word:not(:first-child) .glow { padding-left: 0; }
+.joined .word:not(:last-child), .joined .word:not(:last-child) .glow { padding-right: 0; }
+.joined .word:not(:first-child)::before { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.joined .word:not(:last-child)::before { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .line .word.note { font-size: 0.5em; }
 
 /* text background: off, or the color theme's (set on .window by the page) */
@@ -167,5 +203,5 @@ body {
 
 /* blank-line cutoff: lines before the latest blank fade out over 2s.
    On the line's rows, because Lyrics.svelte animates the opacity of .line itself. */
-.line > * { transition: opacity 0.3s ease; }
+.line > * { transition: opacity 0.45s ease; }
 .line.past-blank > * { opacity: 0; transition-duration: 2s; }

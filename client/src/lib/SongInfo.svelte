@@ -1,12 +1,45 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { server } from './connection.svelte.ts';
 	import type { Place } from './types';
 
 	/** `away`: the lyric controls are taking this spot, so step aside. */
-	let { place, width, away = false }: { place: Place; width: number; away?: boolean } = $props();
+	let { place, away = false, songId }: { place: Place; away?: boolean; songId: number } = $props();
 
 	let failed = $state('');
+	// deriveds, so the frequent playback updates don't restart anything
+	const title = $derived(server.song?.title ?? '');
+	const artist = $derived(server.song?.artist ?? '');
 	const cover = $derived(server.coverSrc);
+
+	// A song change uses a one-second fade: 500ms out, swap metadata,
+	// then 500ms back in. The old metadata stays mounted during the fade-out.
+	let shown = $state.raw({ title: '', artist: '', cover: '' });
+	let transition = $state<'idle' | 'out' | 'in'>('idle');
+	let initialized = false;
+	$effect(() => {
+		songId; // Re-run only when the server identifies a different song.
+		const next = untrack(() => ({ title, artist, cover }));
+
+		if (!initialized) {
+			initialized = true;
+			shown = next;
+			return;
+		}
+
+		transition = 'out';
+		let finishTimer: ReturnType<typeof setTimeout>;
+		const swapTimer = setTimeout(() => {
+			shown = next;
+			transition = 'in';
+			finishTimer = setTimeout(() => { transition = 'idle'; }, 500);
+		}, 500);
+
+		return () => {
+			clearTimeout(swapTimer);
+			clearTimeout(finishTimer);
+		};
+	});
 
 	// scrolls the text back and forth, only when it doesn't fit on its one line
 	function marquee(node: HTMLElement) {
@@ -33,74 +66,88 @@
 	}
 </script>
 
-{#if server.song?.title}
-	<div class="song-info" data-pos={place} data-away={away} aria-hidden={away} style:max-width={`${width}%`}>
-		<div class="album-cover">
-			{#if cover && cover !== failed}
-				<img
-					src={cover}
-					alt=""
-					onerror={() => {
-						failed = cover;
-						server.log('cover failed to load');
-					}}
-				/>
-			{:else}
-				<span aria-hidden="true">♪</span>
-			{/if}
+<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} aria-hidden={away}>
+	{#if shown.title}
+		<div class="card">
+			<div class="album-cover">
+				{#if shown.cover && shown.cover !== failed}
+					<img
+						src={shown.cover}
+						alt=""
+						onerror={() => {
+							failed = shown.cover;
+							server.log('cover failed to load');
+						}}
+					/>
+				{:else}
+					<span aria-hidden="true">♪</span>
+				{/if}
+			</div>
+			<div class="song-text">
+				<p class="title" use:marquee><span class="run"><span class="word">{shown.title}</span></span></p>
+				{#if shown.artist}
+					<p class="artist" use:marquee><span class="run"><span class="word">{shown.artist}</span></span></p>
+				{/if}
+			</div>
 		</div>
-		<div class="song-text">
-			<p class="title" use:marquee><span class="run"><span class="word">{server.song.title}</span></span></p>
-			{#if server.song.artist}
-				<p class="artist" use:marquee><span class="run"><span class="word">{server.song.artist}</span></span></p>
-			{/if}
-		</div>
-	</div>
-{/if}
+	{/if}
+</div>
 
 <style>
+	/* the old and new song share one grid cell while they cross-fade */
 	.song-info {
 		flex: none;
+		display: grid;
+		grid-template: 100% / minmax(0, 1fr);
+		width: 100%;
+		font-weight: 700;
+		line-height: 1.3;
+		/* Song changes fade out, swap metadata, then fade back in. */
+		opacity: 1;
+		transition: opacity 0.5s ease, transform 0.16s ease, visibility 0s;
+	}
+	.song-info[data-song-transition='out'] {
+		opacity: 0;
+	}
+	.song-info[data-song-transition='in'] {
+		opacity: 1;
+	}
+	.card {
+		grid-area: 1 / 1;
 		display: flex;
 		justify-content: center;
 		align-items: center;
 		gap: clamp(16px, 0.833vw, 21px);
-		width: 100%;
-		min-width: min(160px, 100%);
-		margin: 0 auto;
-		font-weight: 700;
-		line-height: 1.3;
-		/* fades up and out as the controls rise in from below (see LyricControl) */
-		transition:
-			opacity 0.22s ease,
-			transform 0.22s ease,
-			visibility 0s;
+		min-width: 0;
 	}
 	.song-info[data-away='true'] {
 		opacity: 0;
 		transform: translateY(-8px);
 		visibility: hidden;
 		pointer-events: none;
-		transition:
-			opacity 0.18s ease,
-			transform 0.22s ease,
-			visibility 0s 0.22s;
+		transition: opacity 0.16s ease, transform 0.16s ease, visibility 0s 0.16s;
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.song-info,
-		.song-info[data-away='true'] {
+		.song-info[data-away='true'],
+		.song-info[data-song-transition='out'],
+		.song-info[data-song-transition='in'] {
 			transition: none;
 		}
 	}
 	.song-info[data-pos='left'] {
-		justify-content: flex-start;
 		margin-left: 0;
 	}
-	.song-info[data-pos='right'] {
-		flex-direction: row-reverse;
+	.song-info[data-pos='left'] .card {
 		justify-content: flex-start;
+	}
+	.song-info[data-pos='right'] {
 		margin-right: 0;
 		text-align: right;
+	}
+	.song-info[data-pos='right'] .card {
+		flex-direction: row-reverse;
+		justify-content: flex-start;
 	}
 	.album-cover {
 		flex: none;

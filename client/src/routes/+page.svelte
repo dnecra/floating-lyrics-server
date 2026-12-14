@@ -5,7 +5,7 @@
 	import DebugPanel from '#lib/DebugPanel.svelte';
 	import SongInfo from '#lib/SongInfo.svelte';
 	import LyricControl from '#lib/LyricControl.svelte';
-	import Lyrics from '#lib/Lyrics.svelte';
+	import LyricDeck from '#lib/LyricDeck.svelte';
 	import { server } from '#lib/connection.svelte.ts';
 	import { FONT_WEIGHTS, settings } from '#lib/settings.svelte.ts';
 	import { themeColors } from '#lib/theme.svelte.ts';
@@ -41,14 +41,22 @@
 	// controls are up, the song info steps aside.
 	let controlsOpen = $state(false);
 
-	// Blank-line cutoff (desktop only): the latest real blank at or before the
-	// active line. Derived, so it can never hide the active line or go stale.
 	const desktop = new MediaQuery('min-width: 768px');
-	const cutoff = $derived(
-		desktop.current
-			? lines.findLastIndex((line, i) => i <= active && line.blank && line.injected !== 'leading')
-			: -1
-	);
+
+	// Song change, like the ambient background: the old lyrics stay until the new ones are
+	// ready, then the two cross-fade. A slow fetch only holds them for HOLD_MS.
+	const HOLD_MS = 1200;
+	let deck = $state(untrack(() => server.songId));
+	$effect.pre(() => {
+		const id = server.songId;
+		if (id === untrack(() => deck)) return;
+		if (server.lyricsState !== 'loading') {
+			deck = id;
+			return;
+		}
+		const timer = setTimeout(() => (deck = id), HOLD_MS);
+		return () => clearTimeout(timer);
+	});
 
 	const hasSubs = $derived(lines.some((line) => line.roma || line.tr));
 
@@ -87,25 +95,29 @@
 >
 	<DebugPanel />
 
-	{#key server.songId}
-		<Lyrics
-			{lines}
-			{active}
-			{playing}
-			{showRoma}
-			{showTr}
-			{cutoff}
-			karaoke={settings.karaoke}
-			lyricAnimation={settings.lyricAnimation}
-			elapsed={server.elapsed}
-			zoom={settings.zoom}
-			place={settings.position}
-			lyricMode={settings.lyricMode}
-			width={settings.width}
-		/>
-	{/key}
+	<!-- an each, not a key block: a deck on its way out keeps its own id -->
+	{#each [deck] as id (id)}
+		<div class="deck">
+			<LyricDeck
+				live={id === server.songId}
+				desktop={desktop.current}
+				{lines}
+				{active}
+				{playing}
+				{showRoma}
+				{showTr}
+				karaoke={settings.karaoke}
+				lyricAnimation={settings.lyricAnimation}
+				elapsed={server.elapsed}
+				zoom={settings.zoom}
+				place={settings.position}
+				lyricMode={settings.lyricMode}
+				width={settings.width}
+			/>
+		</div>
+	{/each}
 
-		<SongInfo place={settings.position} width={settings.width} away={controlsOpen} />
+		<SongInfo place={settings.position} away={controlsOpen} songId={server.songId} />
 
 		<LyricControl
 			bind:visible={controlsOpen}

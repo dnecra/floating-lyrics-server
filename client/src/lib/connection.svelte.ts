@@ -1,4 +1,4 @@
-import { SCROLL_LEAD_MS, WORD_LEAD_MS } from './timing';
+import { SCROLL_LEAD_MS } from './timing';
 import { lyricsToLines } from './lrc';
 import { seedFromPixels } from './theme.svelte';
 import type { Line } from './types';
@@ -369,9 +369,16 @@ class LyricsConnection {
 		this.#syncActive(value);
 		const ms = value * 1000;
 		const nextLine = this.lines[this.active + 1]?.t ?? Infinity;
-		// word-synced lines also need a tick at each word boundary
-		const nextWord = this.lines[this.active]?.words?.find((word) => word.t - WORD_LEAD_MS > ms)?.t ?? Infinity;
-		const wait = Math.min(nextLine - SCROLL_LEAD_MS - ms, nextWord - WORD_LEAD_MS - ms, 1000 - (ms % 1000));
+		// Word-synced lines also need a tick at each line start and word boundary. The previous
+		// line counts too: it is still being sung while the next one scrolls in early.
+		let nextWord = Infinity;
+		for (const line of [this.lines[this.active - 1], this.lines[this.active]]) {
+			if (!line) continue;
+			for (const t of [line.t, ...(line.words?.map((word) => word.t) ?? [])]) {
+				if (t > ms && t < nextWord) nextWord = t;
+			}
+		}
+		const wait = Math.min(nextLine - SCROLL_LEAD_MS - ms, nextWord - ms, 1000 - (ms % 1000));
 		this.#clock = setTimeout(this.#tick, Math.max(10, wait) + 1);
 	};
 

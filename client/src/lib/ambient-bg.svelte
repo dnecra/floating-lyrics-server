@@ -1,9 +1,28 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
+
 	let { color, accent }: { color: string; accent: string } = $props();
+
+	// one small tile of random grey, drawn once; after that the grain only moves it around
+	let grain = $state('');
+	onMount(() => {
+		const canvas = document.createElement('canvas');
+		canvas.width = canvas.height = 160;
+		const context = canvas.getContext('2d');
+		if (!context) return;
+		const image = context.createImageData(160, 160);
+		for (let i = 0; i < image.data.length; i += 4) {
+			image.data[i] = image.data[i + 1] = image.data[i + 2] = Math.random() * 255;
+			image.data[i + 3] = 255;
+		}
+		context.putImageData(image, 0, 0);
+		grain = `url(${canvas.toDataURL()})`;
+	});
 </script>
 
 <div class="ambient-bg" style:--amb={color} style:--amb-accent={accent} aria-hidden="true">
 	<i></i><i></i><i></i>
+	<div class="grain" style:background-image={grain}></div>
 </div>
 
 <style>
@@ -44,5 +63,22 @@
 		50% { transform: translate(calc(var(--x) * 0.7), calc(var(--y) * 0.35)) rotate(50deg) scale(0.8, 1.1); }
 		100% { transform: translate(var(--x), var(--y)) rotate(100deg) scale(1.1, 0.85); }
 	}
-	@media (prefers-reduced-motion: reduce) { i { animation: none; } }
+	/* film grain: a transform-only animation in hard steps, so nothing is repainted */
+	.grain {
+		position: absolute; inset: -160px;
+		opacity: 0.045; /* strength of the noise */
+		animation: grain 0.8s steps(1) infinite;
+		will-change: transform;
+	}
+	@keyframes grain {
+		0% { transform: translate(0, 0); }
+		12.5% { transform: translate(-53px, 31px); }
+		25% { transform: translate(47px, -71px); }
+		37.5% { transform: translate(-97px, -23px); }
+		50% { transform: translate(83px, 67px); }
+		62.5% { transform: translate(-29px, -109px); }
+		75% { transform: translate(113px, -11px); }
+		87.5% { transform: translate(-73px, 89px); }
+	}
+	@media (prefers-reduced-motion: reduce) { i, .grain { animation: none; } }
 </style>
