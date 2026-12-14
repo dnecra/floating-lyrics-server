@@ -85,12 +85,12 @@ body {
 .lyric-container { touch-action: none; }
 .window > .width-guide { align-self: end; height: 72vh; max-height: 100%; }
 
-/* scroll mode: feathered top and bottom around its three lines (positions set by Lyrics.svelte) */
+/* feathered top and bottom around the three lines (positions set by Lyrics.svelte) */
 @property --feather-a { syntax: '<length>'; inherits: false; initial-value: 0px; }
 @property --feather-b { syntax: '<length>'; inherits: false; initial-value: 0px; }
 @property --feather-c { syntax: '<length>'; inherits: false; initial-value: 0px; }
 @property --feather-d { syntax: '<length>'; inherits: false; initial-value: 0px; }
-.lyric-container[data-mode='scroll'] {
+.lyric-container {
 	mask-image: linear-gradient(to bottom,
 		transparent var(--feather-a), rgba(0, 0, 0, 0.4) calc(var(--feather-a) + var(--feather-tail, 0px)), #000 var(--feather-b),
 		#000 var(--feather-c), rgba(0, 0, 0, 0.4) calc(var(--feather-d) - var(--feather-tail, 0px)), transparent var(--feather-d));

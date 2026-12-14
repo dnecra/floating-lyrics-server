@@ -10,7 +10,7 @@ import {
 	WIDTH_DEFAULT
 } from './lyric-limits';
 import { readStoredJson, writeStoredJson } from './storage';
-import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, LyricMode, Place, RomanizationMode } from './types';
+import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode } from './types';
 
 /**
  * Scroller settings, persisted under their own key. The full player and the
@@ -19,9 +19,9 @@ import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Ly
  */
 const STORAGE_KEY = 'lyricScrollerSettings';
 /**
- * Bumped when the defaults of font size, font weight, lyric mode and width changed.
+ * Bumped when the defaults of font size, font weight and width changed.
  * Settings saved by an older version would otherwise override the new defaults forever
- * (an old width of 90% is not even allowed any more), so those four are not carried over.
+ * (an old width of 90% is not even allowed any more), so those three are not carried over.
  * Everything else the user picked (theme, position, subtitles...) is kept.
  */
 const SCHEMA_VERSION = 2;
@@ -37,7 +37,6 @@ export const FONT_WEIGHT_PRESETS: FontWeightPreset[] = ['thin', 'regular', 'bold
 export const BACKGROUND_PRESETS: BackgroundPreset[] = ['none', 'solid'];
 export const COLOR_THEMES: ColorTheme[] = ['white', 'rose', 'amber', 'mint', 'sky', 'violet', 'dynamic'];
 export const LYRIC_ANIMATIONS: LyricAnimation[] = ['bounce', 'float', 'swell', 'glow'];
-export const LYRIC_MODES: LyricMode[] = ['scroll', 'single', 'double', 'triple'];
 
 type SavedSettings = {
 	version?: number;
@@ -45,7 +44,6 @@ type SavedSettings = {
 	fontWeightPreset?: FontWeightPreset;
 	backgroundPreset?: BackgroundPreset;
 	position?: Place;
-	lyricMode?: LyricMode;
 	colorTheme?: ColorTheme;
 	width?: number;
 	/** The size the user chose, in px. What is drawn may be different (see `effectiveFontSize`). */
@@ -64,7 +62,6 @@ class ScrollerSettings {
 	backgroundPreset = $state<BackgroundPreset>('solid');
 	colorTheme = $state<ColorTheme>('dynamic');
 	position = $state<Place>('middle');
-	lyricMode = $state<LyricMode>('scroll');
 	/** Lyric container width, % of the stage. */
 	width = $state(WIDTH_DEFAULT);
 	/**
@@ -112,9 +109,6 @@ class ScrollerSettings {
 		if (saved.position === 'left' || saved.position === 'middle' || saved.position === 'right') {
 			this.position = saved.position;
 		}
-		if (current && LYRIC_MODES.includes(saved.lyricMode as LyricMode)) {
-			this.lyricMode = saved.lyricMode as LyricMode;
-		}
 		if (typeof saved.karaoke === 'boolean') this.karaoke = saved.karaoke;
 		if (LYRIC_ANIMATIONS.includes(saved.lyricAnimation as LyricAnimation)) {
 			this.lyricAnimation = saved.lyricAnimation as LyricAnimation;
@@ -133,7 +127,6 @@ class ScrollerSettings {
 			fontWeightPreset: this.fontWeightPreset,
 			backgroundPreset: this.backgroundPreset,
 			position: this.position,
-			lyricMode: this.lyricMode,
 			colorTheme: this.colorTheme,
 			width: this.width,
 			fontSize: this.fontSize,

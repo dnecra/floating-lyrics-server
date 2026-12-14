@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { animate, motionValue, type AnimationPlaybackControls } from 'motion';
 	import { onMount, untrack } from 'svelte';
-	import type { LyricAnimation, Line, LyricMode, Place, TimedWord } from './types';
+	import type { LyricAnimation, Line, Place, TimedWord } from './types';
 	import { words } from './words';
+	import { SCROLL_LEAD_MS } from './timing';
+	import { waveReach, waveScale } from './wave-plan';
 
 	type Props = {
 		lines: Line[];
@@ -12,8 +14,6 @@
 		showTr: boolean;
 		zoom: number;
 		place: Place;
-		/** scroll: a window of lines · single / double / triple: only the active line and its neighbours */
-		lyricMode: LyricMode;
 		width: number; // percent of the stage
 		/** Playback position in seconds, for word-synced highlighting. */
 		elapsed?: number;
@@ -22,7 +22,7 @@
 		karaoke?: boolean;
 		lyricAnimation?: LyricAnimation;
 	};
-	let { lines, active, playing = false, showRoma, showTr, zoom, place, lyricMode, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce' }: Props = $props();
+	let { lines, active, playing = false, showRoma, showTr, zoom, place, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce' }: Props = $props();
 
 	const elapsedMs = $derived(elapsed * 1000);
 
@@ -44,9 +44,9 @@
 	//   a moving layout. Zoom is smoothed by scaling the whole block instead.
 	// All springs use bounce 0 (critically damped): they cannot overshoot.
 	//
-	// All modes rest on the bottom edge of the stage and move the same way; the lines a mode
-	// doesn't keep are simply faded out. Scroll mode shows three lines, the active one in the
-	// middle, inside a feathered mask (--feather-* below). Browsing slides lines through it.
+	// The block rests on the bottom edge of the stage. Three lines show, the active one in the
+	// middle, inside a feathered mask (--feather-* below); the rest are faded out. Browsing slides
+	// lines through the mask.
 
 	const SPRING = {
 		follow: { type: 'spring', visualDuration: 0.55, bounce: 0 },
@@ -63,13 +63,7 @@
 	const STEP_MAX = 2; // forward steps up to this many lines still get the ripple
 	const REACH = 1.5; // a jump visibly travels at most this many window heights; further ones cross-fade
 
-	// How many lines each mode keeps before and after the active one (scroll keeps them all).
-	const KEEP: Record<LyricMode, { before: number; after: number }> = {
-		scroll: { before: 1, after: 1 },
-		single: { before: 0, after: 0 },
-		double: { before: 1, after: 0 },
-		triple: { before: 1, after: 1 }
-	};
+	const AROUND = 1; // lines kept visible before and after the active one
 
 	// word stagger: 55ms apart, squeezed on long lines so the last word never lags
 	const delay = (i: number, count: number, start = 80) => Math.round(start + i * Math.min(55, 600 / count));
@@ -171,7 +165,6 @@
 	let lastView = 0;
 	let lastTops: number[] = [];
 	let lastBrowsing = false;
-	let lastStyle = untrack(() => lyricMode);
 	let lastPlace = untrack(() => place);
 	let drawnAt = 0;
 
@@ -213,40 +206,32 @@
 	const currentY = (el: HTMLElement) => new DOMMatrixReadOnly(getComputedStyle(el).transform).m42;
 
 	// Where the lines belong for this moment. `S` is the offset every line is moved by.
-	// Left and right rest on the bottom edge: the last kept line (the active one for
-	// single/double, its next one for triple and scroll) sits at the bottom of the page.
-	// The middle position centres on the screen instead. Scroll mode reserves that bottom slot even after the last line, so the active
-	// line stays in the middle. Browsing can bring any line into that middle slot.
-	function layout(
-		els: HTMLElement[],
-		index: number,
-		view: number,
-		browsing: number | null,
-		style: LyricMode
-	) {
+	// Left and right rest on the bottom edge: the line after the active one sits at the bottom
+	// of the page. The middle position centres the active line on the screen instead. The bottom
+	// slot is reserved even after the last line, so the active line stays in the middle.
+	// Browsing can bring any line into that middle slot.
+	function layout(els: HTMLElement[], index: number, view: number, browsing: number | null) {
 		const at = (i: number) => els[Math.min(Math.max(i, 0), els.length - 1)];
 		const bottom = (i: number) => at(i).offsetTop + at(i).offsetHeight;
 		const middle = (i: number) => at(i).offsetTop + at(i).offsetHeight / 2;
-		// the bottom of the group when line `i` is in the middle of scroll mode's three
+		// the bottom of the group when line `i` is in the middle of the three
 		const slot = (i: number) => {
 			const next = i + 1 < els.length ? at(i + 1) : null;
 			if (next) return next.offsetTop + next.offsetHeight;
 			return bottom(i) + (parseFloat(getComputedStyle(at(i)).marginBottom) || 0);
 		};
-		const scroll = style === 'scroll';
 		// room under the group, so descenders and the feather never reach the edge of the box
 		const tail = (parseFloat(getComputedStyle(els[0]).fontSize) || 32) * 0.6;
 		// before the first line, the first line waits at the focus
 		const focus = Math.max(index, 0);
-		const anchor = (scroll ? slot(focus) : bottom(index + KEEP[style].after)) + tail;
+		const anchor = slot(focus) + tail;
 		let follow = view - anchor;
-		let ceil = view - tail - (scroll ? slot(0) : middle(0));
-		let floor = view - tail - (scroll ? slot(els.length - 1) : middle(els.length - 1));
+		let ceil = view - tail - slot(0);
+		let floor = view - tail - slot(els.length - 1);
 		if (place === 'middle') {
-			// centred on the screen: the active line, or the pair in double mode
+			// centred on the screen
 			const centre = window.innerHeight / 2 - stage.offsetTop;
-			const pair = style === 'double' && focus > 0;
-			follow = centre - (pair ? (at(focus - 1).offsetTop + bottom(focus)) / 2 : middle(focus));
+			follow = centre - middle(focus);
 			ceil = centre - middle(0);
 			floor = centre - middle(els.length - 1);
 		}
@@ -254,7 +239,7 @@
 		return { S, anchor, follow, floor, ceil, tail };
 	}
 
-	// Scroll mode's mask: solid over the active line, softening across the previous and next
+	// The mask: solid over the active line, softening across the previous and next
 	// lines, and clear only beyond them. Measured from the resting layout, so browsing does not move it.
 	function feather(tops: number[], heights: number[], index: number, follow: number, anchor: number, tail: number) {
 		const i = Math.min(Math.max(index, 0), tops.length - 1);
@@ -329,30 +314,23 @@
 		fadeRun = animate(fade, 1, { duration: 0.4, ease: 'easeOut' });
 	}
 
-	function run(index: number, style: LyricMode, browsing: number | null) {
+	function run(index: number, browsing: number | null) {
 		const els = rows();
 		const view = stage.clientHeight;
 		if (!els.length || !view) return;
 
 		fit(els);
-		const { S, anchor, follow, tail } = layout(els, index, view, browsing, style);
-		const keep = KEEP[style];
-		const focus = style === 'scroll' ? Math.max(index, 0) : index;
-		const shown = (i: number) => i >= focus - keep.before && i <= focus + keep.after;
+		const { S, anchor, follow, tail } = layout(els, index, view, browsing);
+		const focus = Math.max(index, 0);
+		const shown = (i: number) => i >= focus - AROUND && i <= focus + AROUND;
 		// read everything first, then write, so the browser lays out once
 		const tops = els.map((el) => el.offsetTop);
 		const heights = els.map((el) => el.offsetHeight);
 
 		// for zoom to scale around: the screen's centre, or the bottom of the kept lines
 		drawnAt = place === 'middle' ? window.innerHeight / 2 - stage.offsetTop : anchor - tail + follow;
-		if (style === 'scroll') feather(tops, heights, index, follow, anchor, tail);
+		feather(tops, heights, index, follow, anchor, tail);
 		const relaid = !same(tops, lastTops) || view !== lastView || place !== lastPlace;
-		// All modes keep normal document order, so advancing the active line always
-		// carries the lyric group upward rather than reversing the pair.
-		const paired = false;
-		const f = Math.min(Math.max(index, 0), els.length - 1);
-		const target = (_i: number) => S;
-		if (paired && entered && !relaid && Math.abs(index - lastIndex) > 4) dip();
 		let regionTop = Infinity;
 		let regionBottom = -Infinity;
 		const moved = S !== lastS;
@@ -370,11 +348,9 @@
 							: forward >= 1 && forward <= STEP_MAX && Math.abs(S - lastS) < view * 0.9
 								? 'step'
 								: 'seek'
-		const modeChanged = entered && style !== lastStyle;
-		if (modeChanged && !calm()) animate(stage, { opacity: [0.72, 1] }, { duration: 0.14, ease: 'easeOut' });
 		const still = calm();
 		const now = performance.now();
-		const jump = !modeChanged && !paired && !still && (mode === 'browse' || mode === 'release' || mode === 'seek');
+		const jump = !still && (mode === 'browse' || mode === 'release' || mode === 'seek');
 
 		// ── a jump: place every line at the new offset, and let the block catch up ──
 		let from = drift.get();
@@ -408,7 +384,7 @@
 			if (!row) runs.set(el, (row = { at: NaN, look: '', start: 0 }));
 			const h = heights[i];
 			const seen = (y: number) => y + hi + h > -view && y + lo < view * 2; // on screen, or close to it
-			const near = paired ? Math.abs(i - f) <= 3 : seen(tops[i] + S) || (entered && !jump && seen(tops[i] + lastS));
+			const near = seen(tops[i] + S) || (entered && !jump && seen(tops[i] + lastS));
 
 			// Lines near the screen keep their own layer, so a step only moves it and never
 			// re-draws it. It changes only as a line crosses the margin, far from view.
@@ -418,14 +394,9 @@
 			}
 
 			// position
-			if (paired) {
-				const y = target(i);
-				if (still || modeChanged || (entered && relaid) || !near) snap(el, row, y);
-				else if (!entered) glide(el, row, y + ENTER, y, { duration: ENTER_TIME, ease: ENTER_EASE }, entering(i));
-				else if (row.at !== y) glide(el, row, row.go ? null : Number.isNaN(row.at) ? y : row.at, y, SPRING.follow);
-			} else if (mode === 'none') {
+			if (mode === 'none') {
 				// nothing moved
-			} else if (still || modeChanged || mode === 'snap' || (mode === 'enter' && !near)) {
+			} else if (still || mode === 'snap' || (mode === 'enter' && !near)) {
 				snap(el, row, S);
 			} else if (jump) {
 				// every line goes to the new offset together; the block's own displacement does the travelling.
@@ -455,9 +426,9 @@
 
 			// look: only animate when it actually changes
 			// a line that would hang over the edge of the box fades out whole, so none is ever cut
-			const whole = tops[i] + target(i) >= -4 && tops[i] + h + target(i) <= view + 4;
+			const whole = tops[i] + S >= -4 && tops[i] + h + S <= view + 4;
 			if (shown(i)) {
-				const rest = tops[i] + (style === 'double' ? target(i) : follow);
+				const rest = tops[i] + follow;
 				regionTop = Math.min(regionTop, rest);
 				regionBottom = Math.max(regionBottom, rest + h);
 			}
@@ -492,7 +463,6 @@
 		lastView = view;
 		lastTops = tops;
 		lastBrowsing = browsing !== null;
-		lastStyle = style;
 		lastPlace = place;
 	}
 
@@ -504,10 +474,9 @@
 		void showTr;
 		void place;
 		const index = active;
-		const style = lyricMode;
 		const browsing = manual;
 		if (!ready) return;
-		untrack(() => run(index, style, browsing));
+		untrack(() => run(index, browsing));
 	});
 
 	// Zoom changes the layout at once; scale the whole block from its old size so
@@ -561,49 +530,81 @@
 	});
 
 	// ── words ───────────────────────────────────────────────────────────────
-	// Word bounce and glow, started each time a line becomes active. They are never
-	// cut off: when the next line takes over, what is left of a wave plays out quickly,
-	// so fast songs don't pile several waves on top of each other.
-	type Wave = { go: AnimationPlaybackControls; at: number }; // `at`: when it starts, in ms
+	// Word bounce and glow, started each time a line becomes active. A wave is fitted to the time
+	// its line has before the next one takes over (wave-plan.ts): squeezed when that is short,
+	// skipped when there is no room for it to read, so it never has to be cut off half way.
+	// Whatever is still moving when the next line takes over (a seek, say) is eased back to rest
+	// rather than sped up or snapped, which would show as a jiggle.
+	type Wave = { go: AnimationPlaybackControls; at: number; el: HTMLElement; glow: boolean }; // `at`: when it starts, in ms
 	const waves = new Map<HTMLElement, Wave[]>();
-	const hurry = (keep: HTMLElement) =>
-		waves.forEach((list, row) => {
-			if (row === keep) return;
-			const now = performance.now();
-			// not started yet: it starts and ends in the same pose, so skipping to the end is invisible
-			list.forEach(({ go, at }) => (now < at ? go.complete() : (go.speed = 3)));
-			waves.delete(row);
-		});
+	const SETTLE = 0.18; // seconds a leftover wave takes to come to rest
 
-	// every style starts and ends at rest, so a hurried wave never jumps
+	function settle(row: HTMLElement) {
+		const list = waves.get(row);
+		if (!list) return;
+		waves.delete(row);
+		const now = performance.now();
+		// read every pose first, then write, so the page is styled once
+		const poses = list.map(({ el, glow, at }) => (now < at ? null : getComputedStyle(el)[glow ? 'opacity' : 'transform']));
+		list.forEach(({ go, el, glow }, n) => {
+			go.cancel();
+			const from = poses[n];
+			if (from === null) return; // not started yet: still at rest, nothing to undo
+			const to = glow ? { opacity: '0' } : { transform: 'translateY(0px)' };
+			if (glow ? Number(from) < 0.01 : from === 'none') return;
+			// plain WAAPI: it blends a mid-wave matrix into rest, and leaves no inline style behind
+			el.animate([glow ? { opacity: from } : { transform: from }, to], { duration: SETTLE * 1000, easing: 'ease-out' });
+		});
+	}
+
+	// every style starts and ends at rest. `k` (0..1) shrinks how far a squeezed wave reaches.
+	const rise = (em: number) => (k: number) => ['translateY(0em)', `translateY(${-em * k}em)`, 'translateY(0em)'];
 	const SOFT = { duration: 2, times: [0, 0.5, 1], ease: 'easeInOut' as const };
 	const WAVES = {
-		bounce: { frames: ['translateY(0em)', 'translateY(-0.4em)', 'translateY(0em)'], duration: 1.2, times: [0, 0.35, 1], ease: [[0.3, 0.5, 0.3, 1], [0.4, 0, 0.15, 1]] as [number, number, number, number][] },
-		float: { ...SOFT, frames: ['translateY(0em)', 'translateY(-0.12em)', 'translateY(0em)'] },
-		swell: { ...SOFT, frames: ['scale(1)', 'scale(1.06)', 'scale(1)'] },
-		glow: { ...SOFT, frames: ['translateY(0em)', 'translateY(0em)', 'translateY(0em)'] }
+		bounce: { frames: rise(0.4), duration: 1.2, times: [0, 0.35, 1], ease: [[0.3, 0.5, 0.3, 1], [0.4, 0, 0.15, 1]] as [number, number, number, number][] },
+		float: { ...SOFT, frames: rise(0.12) },
+		swell: { ...SOFT, frames: (k: number) => ['scale(1)', `scale(${1 + 0.06 * k})`, 'scale(1)'] },
+		glow: { ...SOFT, frames: (_k: number) => ['translateY(0em)', 'translateY(0em)', 'translateY(0em)'] }
 	};
+	// When the clock is corrected the active line can step back a line and forward again. That is
+	// the same line coming back, not a new one: it must not bounce a second time.
+	const played = new WeakMap<HTMLElement, { at: number; kind: LyricAnimation }>();
+	const REPLAY_MS = 2500;
 	$effect(() => {
 		const { frames, duration, times, ease } = WAVES[lyricAnimation];
 		const row = rows()[current];
 		if (!row || calm()) return;
-		hurry(row);
-		waves.get(row)?.forEach(({ go }) => go.complete()); // only if the same line is activated again within its own wave
+		[...waves.keys()].forEach(settle); // the previous line's, and this one's if it is activated again within its own wave
+		const again = played.get(row);
+		if (again && again.kind === lyricAnimation && performance.now() - again.at < REPLAY_MS) return;
+
+		const els = [...row.querySelectorAll<HTMLElement>('.word:not(.note)')];
+		if (!els.length) return;
+		// how long the wave needs at normal speed, against what the line has left before the next takes over
+		const last = Math.max(...els.map((word) => Number(word.dataset.delay)));
+		const glows = els.some((word) => word.querySelector('.glow'));
+		const full = last + (duration + (glows ? 0.2 : 0)) * 1000;
+		const room = untrack(() => {
+			const next = lines[current + 1];
+			// paused or on the last line, the line stays up as long as it takes
+			return playing && next ? next.t - (elapsedMs + SCROLL_LEAD_MS) : Infinity;
+		});
+		const scale = waveScale(full, room);
+		if (!scale) return;
+		const pose = frames(waveReach(scale));
+
 		const start = performance.now();
-		const running = [...row.querySelectorAll<HTMLElement>('.word:not(.note)')].flatMap((word) => {
-			const delay = Number(word.dataset.delay) / 1000;
-			const glow = word.querySelector('.glow');
+		played.set(row, { at: start, kind: lyricAnimation });
+		const running = els.flatMap((word) => {
+			const delay = (Number(word.dataset.delay) / 1000) * scale;
+			const glow = word.querySelector<HTMLElement>('.glow');
 			const at = start + delay * 1000;
 			// a transform string (not `y`) keeps this independent of anything else moving the word
-			const bounce = animate(
-				word,
-				{ transform: frames },
-				{ duration, delay, times, ease }
-			);
-			if (!glow) return [{ go: bounce, at }];
+			const bounce = animate(word, { transform: pose }, { duration: duration * scale, delay, times, ease });
+			if (!glow) return [{ go: bounce, at, el: word, glow: false }];
 			return [
-				{ go: bounce, at },
-				{ go: animate(glow, { opacity: [0, 1, 0] }, { duration: duration + 0.2, delay, times, ease: 'easeInOut' }), at }
+				{ go: bounce, at, el: word, glow: false },
+				{ go: animate(glow, { opacity: [0, 1, 0] }, { duration: (duration + 0.2) * scale, delay, times, ease: 'easeInOut' }), at, el: glow, glow: true }
 			];
 		});
 		waves.set(row, running);
@@ -642,7 +643,6 @@
 
 	$effect(() => {
 		void place;
-		void lyricMode; // the other modes show fixed lines, so there is nothing to browse
 		untrack(release);
 	});
 	$effect(() => {
@@ -655,7 +655,7 @@
 	function scrollLines(delta: number) {
 		const els = rows();
 		if (!els.length) return;
-		const { follow, floor, ceil } = layout(els, active, stage.clientHeight, null, 'scroll');
+		const { follow, floor, ceil } = layout(els, active, stage.clientHeight, null);
 		manual = Math.max(floor, Math.min(ceil, (manual ?? follow) - delta));
 		rest();
 	}
@@ -667,7 +667,7 @@
 
 	let drag: { id: number; start: number; y: number; moved: boolean } | null = null;
 	function pointerdown(e: PointerEvent) {
-		if (!e.isPrimary || e.button !== 0 || lyricMode !== 'scroll') return;
+		if (!e.isPrimary || e.button !== 0) return;
 		drag = { id: e.pointerId, start: e.clientY, y: e.clientY, moved: false };
 	}
 	function pointermove(e: PointerEvent) {
@@ -697,7 +697,6 @@
 	class="lyric-container"
 	bind:this={stage}
 	class:settled
-	data-mode={lyricMode}
 	style:width={`${width}%`}
 	onpointerdown={pointerdown}
 >

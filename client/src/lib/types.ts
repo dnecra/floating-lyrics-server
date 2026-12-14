@@ -16,8 +16,6 @@ export type Line = {
 
 export type LyricAnimation = 'bounce' | 'float' | 'swell' | 'glow';
 export type Place = 'left' | 'middle' | 'right';
-/** scroll: a window of lines · single: the active line · double: previous + active · triple: previous + active + next */
-export type LyricMode = 'scroll' | 'single' | 'double' | 'triple';
 export type RomanizationMode = 'both' | 'romanized' | 'translated' | 'off';
 export type FontWeightPreset = 'thin' | 'regular' | 'bold';
 export type BackgroundPreset = 'none' | 'solid';

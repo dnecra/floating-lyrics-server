@@ -2,15 +2,14 @@
 	import { animate, stagger } from 'motion';
 	import { onMount } from 'svelte';
 	import { clampWidth as limitWidth, WIDTH_DEFAULT, WIDTH_MAX, WIDTH_MIN } from './lyric-limits';
-	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, LYRIC_ANIMATIONS, LYRIC_MODES, nextInCycle, ROMANIZATION_MODES } from './settings.svelte';
-	import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, LyricMode, Place, RomanizationMode } from './types';
+	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, LYRIC_ANIMATIONS, nextInCycle, ROMANIZATION_MODES } from './settings.svelte';
+	import type { LyricAnimation, BackgroundPreset, ColorTheme, FontWeightPreset, Place, RomanizationMode } from './types';
 
 	type Props = {
 		romanizationMode?: RomanizationMode;
 		fontWeightPreset?: FontWeightPreset;
 		backgroundPreset?: BackgroundPreset;
 		place?: Place;
-		lyricMode?: LyricMode;
 		colorTheme?: ColorTheme;
 		width?: number;
 		/** Whether the button bar is showing. The page uses it to move the song info out of the way. */
@@ -27,7 +26,6 @@
 		backgroundPreset = $bindable<BackgroundPreset>('solid'),
 		colorTheme = $bindable<ColorTheme>('dynamic'),
 		place = $bindable<Place>('middle'),
-		lyricMode = $bindable<LyricMode>('scroll'),
 		width = $bindable(WIDTH_DEFAULT),
 		visible = $bindable(false),
 		hasSubs = false,
@@ -44,16 +42,6 @@
 	const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 	const aligns = $derived(place === 'left' ? [1, 1, 1] : place === 'middle' ? [3, 1, 3] : [5, 1, 5]);
-
-	// The mode button draws five line slots; how bright each one is shows which lines the mode keeps.
-	// The middle slot is the active line.
-	const MODE_SLOTS: Record<LyricMode, number[]> = {
-		scroll: [0.3, 0.6, 1, 0.6, 0.3],
-		single: [0.15, 0.15, 1, 0.15, 0.15],
-		double: [0.15, 0.6, 1, 0.15, 0.15],
-		triple: [0.15, 0.6, 1, 0.6, 0.15]
-	};
-	const SLOT_Y = [0.8, 4, 7.2, 10.4, 13.6];
 
 	function cyclePlace() {
 		place = PLACES[(PLACES.indexOf(place) + 1) % PLACES.length];
@@ -269,21 +257,6 @@
 					<rect x={place === 'left' ? 3.3 : place === 'right' ? 8.7 : 6} y="5" width="4" height="6" rx="1" fill="currentColor" />
 				</svg>
 				<span class="label">Position · {place}</span>
-			</button>
-
-			<button
-				class="ctl-item"
-				class:on={lyricMode !== 'scroll'}
-				type="button"
-				onclick={() => (lyricMode = nextInCycle(LYRIC_MODES, lyricMode))}
-				aria-label={`Lyric mode: ${lyricMode}`}
-			>
-				<svg viewBox="0 0 16 16" aria-hidden="true">
-					{#each SLOT_Y as y, i (i)}
-						<rect x="2" {y} width="12" height="1.8" rx="0.9" fill="currentColor" opacity={MODE_SLOTS[lyricMode][i]} />
-					{/each}
-				</svg>
-				<span class="label">Lyric mode · {lyricMode}</span>
 			</button>
 
 			<button class="ctl-item" type="button" onclick={() => (lyricAnimation = nextInCycle(LYRIC_ANIMATIONS, lyricAnimation))} aria-label={`Animation: ${lyricAnimation}`}>

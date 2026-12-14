@@ -69,7 +69,6 @@
 		settings.fontWeightPreset;
 		settings.backgroundPreset;
 		settings.position;
-		settings.lyricMode;
 		settings.colorTheme;
 		settings.width;
 		settings.fontSize;
@@ -85,7 +84,6 @@
 
 <div
 	class="window"
-	data-mode={settings.lyricMode}
 	data-pos={settings.position}
 	data-bg={settings.backgroundPreset}
 	style:--z={settings.zoom}
@@ -112,7 +110,6 @@
 				elapsed={server.elapsed}
 				zoom={settings.zoom}
 				place={settings.position}
-				lyricMode={settings.lyricMode}
 				width={settings.width}
 			/>
 		</div>
@@ -130,7 +127,6 @@
 			bind:fontWeightPreset={settings.fontWeightPreset}
 			bind:backgroundPreset={settings.backgroundPreset}
 			bind:place={settings.position}
-			bind:lyricMode={settings.lyricMode}
 			bind:colorTheme={settings.colorTheme}
 			bind:width={settings.width}
 		/>
