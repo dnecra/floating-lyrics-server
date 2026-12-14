@@ -349,6 +349,36 @@ pub fn build_lyrics_candidate_key(item: &Value) -> String {
     serde_json::json!([provider, artist, title, duration, sync.as_str(), plain]).to_string()
 }
 
+fn timestamp_tag_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // Both LRC forms: `[mm:ss.xx]` (line) and `<mm:ss.xx>` (word).
+    RE.get_or_init(|| regex::Regex::new(r"\[[^\]]*\]|<[^>]*>").expect("valid timestamp regex"))
+}
+
+/// The candidate's lyric text without timestamps, lowercased and
+/// whitespace-collapsed. Two candidates with the same fingerprint are the
+/// same lyrics, even when their timestamps or metadata durations differ.
+pub fn lyrics_text_fingerprint(item: &Value) -> Option<String> {
+    let text = [
+        "wordSyncedLyrics",
+        "wordSyncLyrics",
+        "wordSynced",
+        "syncLyrics",
+        "syncedLyrics",
+        "synced",
+    ]
+    .iter()
+    .find_map(|key| field(item, key))
+    .and_then(|value| value.as_str())?;
+    let without_tags = timestamp_tag_regex().replace_all(text, " ");
+    let normalized = without_tags
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 /// `isLyricsCandidateUsable(item, duration)`.
 pub fn is_lyrics_candidate_usable(item: &Value, duration: f64) -> bool {
     let item_duration = duration_of(item);
@@ -459,5 +489,16 @@ mod tests {
         let item = json!({"syncedLyrics": "x", "duration": 100});
         assert!(is_lyrics_candidate_usable(&item, 110.0));
         assert!(!is_lyrics_candidate_usable(&item, 116.0));
+    }
+
+    #[test]
+    fn lyric_text_fingerprint_ignores_timestamps() {
+        let a = json!({"syncedLyrics": "[00:01.00] Hello world"});
+        let b = json!({"syncedLyrics": "[00:01.05] hello   world"});
+        let enhanced = json!({"wordSyncedLyrics": "[00:01.00] <00:01.00> Hello <00:01.50> world"});
+        let other = json!({"syncedLyrics": "[00:01.00] Hello there"});
+        assert_eq!(lyrics_text_fingerprint(&a), lyrics_text_fingerprint(&b));
+        assert_eq!(lyrics_text_fingerprint(&a), lyrics_text_fingerprint(&enhanced));
+        assert_ne!(lyrics_text_fingerprint(&a), lyrics_text_fingerprint(&other));
     }
 }

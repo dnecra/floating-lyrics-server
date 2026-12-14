@@ -1,6 +1,6 @@
 //! The lyrics fetch pipeline, ported from `lib/lyrics.js`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -26,7 +26,8 @@ use crate::lrc::{
 use crate::matching::{
     build_lyrics_candidate_key, build_lyrics_data_from_candidate, filter_lyrics_results,
     get_lyrics_provider, has_synced_lyrics, is_lyrics_candidate_usable, lyric_sync,
-    normalize_title_for_lyrics_fallback, select_best_match, with_lyrics_provider, LyricSync,
+    lyrics_text_fingerprint, normalize_title_for_lyrics_fallback, select_best_match,
+    with_lyrics_provider, LyricSync,
 };
 use crate::romanization::{
     attach_romanization_payload, build_romanized_lyrics_data, is_romanizable_lyrics_data,
@@ -987,6 +988,13 @@ impl Pipeline {
         // Word-synced lyrics are the richest form: rank them first (stable
         // sort, so every other candidate keeps its provider order).
         candidate_map.sort_by_key(|(_, item, _)| lyric_sync(item));
+        // The same lyrics from another source (or another release of the
+        // album) only differ in timestamps: keep the best-ranked copy.
+        let mut seen: HashSet<String> = HashSet::new();
+        candidate_map.retain(|(_, item, _)| match lyrics_text_fingerprint(item) {
+            Some(fingerprint) => seen.insert(fingerprint),
+            None => true,
+        });
         candidate_map
             .into_iter()
             .map(|(_, item, matched)| (item, matched))
@@ -1409,6 +1417,62 @@ mod tests {
             again.data.unwrap()["syncedLyrics"],
             json!("[00:01.00] second candidate")
         );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn candidates_with_the_same_lyrics_are_deduped() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrics-pipeline-dedupe-{}",
+            crate::cache::now_ms()
+        ));
+        let mock = spawn_mock(vec![(
+            "/api/search",
+            json!([
+                {
+                    "trackName": "Song", "artistName": "Artist", "duration": 200,
+                    "syncedLyrics": "[00:01.00] same words"
+                },
+                {
+                    "trackName": "Song", "artistName": "Artist", "duration": 201,
+                    "syncedLyrics": "[00:01.05] same words"
+                },
+                {
+                    "trackName": "Song", "artistName": "Artist", "duration": 205,
+                    "syncedLyrics": "[00:01.00] other words"
+                }
+            ])
+            .to_string(),
+        )])
+        .await;
+        let naming = Arc::new(CacheNaming::new());
+        let pipeline = Pipeline::new(
+            Arc::new(DetectEs),
+            LrcRedClient::new(mock.clone()),
+            LrclibClient::new(mock.clone()),
+            TranslateClient::new(format!("{mock}/translate_a")),
+            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
+        );
+
+        // An out-of-range offset only reports the candidate count: nothing is
+        // picked, saved or broadcast.
+        let result = pipeline
+            .fetch_lyrics_candidate(
+                "vid4",
+                "Artist",
+                "Song",
+                "",
+                200.0,
+                99,
+                None,
+                &FetchOptions::default(),
+            )
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.total_candidates, 2);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
