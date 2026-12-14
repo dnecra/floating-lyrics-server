@@ -15,8 +15,7 @@ use crate::cache::{
 };
 use crate::js;
 use crate::language::{
-    get_translation_language_meta, is_eligible_translation_line, should_translate_lyric_line,
-    TranslationLanguageMeta,
+    get_translation_language_meta, is_eligible_translation_line, TranslationLanguageMeta,
 };
 use crate::lrc_red::LrcRedClient;
 use crate::lrclib::LrclibClient;
@@ -292,7 +291,7 @@ impl Pipeline {
     }
 
     /// `song_language` is the language detected for the lyrics as a whole.
-    async fn build_translated_lyrics_data(&self, data: &Value, song_language: &str) -> Value {
+    async fn build_translated_lyrics_data(&self, data: &Value) -> Value {
         let normalized = normalize_lyrics_data_for_cache(data);
         let synced_source = data
             .get("syncLyrics")
@@ -304,31 +303,24 @@ impl Pipeline {
         if synced_lines.is_empty() {
             return json!({});
         }
-        // For a non-English song translate every lyric line: guessing the
-        // language of a short line on its own is unreliable.
-        let song_is_foreign = !matches!(song_language, "" | "en" | "eng");
+        // Every lyric line is sent; the service detects the language, and
+        // English lines come back unchanged.
         let eligible: Vec<&SyncedLine> = synced_lines
             .iter()
-            .filter(|line| {
-                if song_is_foreign {
-                    is_eligible_translation_line(&line.text)
-                } else {
-                    should_translate_lyric_line(self.romanizer.as_ref(), &line.text)
-                }
-            })
+            .filter(|line| is_eligible_translation_line(&line.text))
             .collect();
         if eligible.is_empty() {
             return json!({});
         }
         let texts: Vec<String> = eligible.iter().map(|line| line.text.clone()).collect();
-        let translated_texts = self.translate.translate_lines_to_english(&texts).await;
+        let result = self.translate.translate_lines_to_english(&texts).await;
         let mut translated_synced = Vec::new();
         for (index, line) in eligible.iter().enumerate() {
-            let translated = translated_texts
+            let translated = result
+                .lines
                 .get(index)
                 .map(|t| t.trim().to_string())
                 .unwrap_or_default();
-            // An English line in a foreign song comes back unchanged.
             if translated.is_empty()
                 || translated.to_lowercase() == line.text.trim().to_lowercase()
             {
@@ -340,18 +332,14 @@ impl Pipeline {
                 "sourceIndex": line.source_index,
             }));
         }
-        if translated_synced.is_empty() {
-            return json!({});
-        }
-        json!({ "translatedSyncedLyrics": translated_synced })
+        json!({
+            "translatedSyncedLyrics": translated_synced,
+            "detectedLanguage": result.language,
+            "failed": result.failed,
+        })
     }
 
-    async fn resolve_translation_payload(
-        &self,
-        video_id: &str,
-        data: &Value,
-        song_language: &str,
-    ) -> Value {
+    async fn resolve_translation_payload(&self, video_id: &str, data: &Value) -> Value {
         let hash = Self::source_hash(data);
         if let Some(cached) = self.translation_cache.get(video_id).await {
             let cached_hash = cached.get("sourceHash").and_then(|v| v.as_str());
@@ -382,111 +370,31 @@ impl Pipeline {
             return SingleFlight::wait(receiver).await.unwrap_or_else(|| json!({}));
         }
         let started = std::time::Instant::now();
-        let payload = self.build_translated_lyrics_data(data, song_language).await;
+        let payload = self.build_translated_lyrics_data(data).await;
         let elapsed = started.elapsed().as_millis();
         let lines = translated_line_count(&payload);
-        if payload
-            .as_object()
-            .map(|o| !o.is_empty())
-            .unwrap_or(false)
-        {
+        let failed = payload.get("failed") == Some(&Value::Bool(true));
+        let language = match payload.get("detectedLanguage").and_then(|v| v.as_str()) {
+            Some(language) if !language.is_empty() => language,
+            _ => "unknown",
+        };
+        // "Nothing to translate" is cached too, so English songs are only
+        // sent once. Failures are retried next time.
+        if !failed && payload.get("detectedLanguage").is_some() {
             self.translation_cache
                 .set(video_id, &payload, Some(&hash))
                 .await;
-            crate::log::log_event(
-                "info",
-                "TRANSLATE",
-                &format!("[TRANSLATE] Translated {lines} lines for {video_id} in {elapsed} ms"),
-            );
-        } else {
-            crate::log::log_event(
-                "info",
-                "TRANSLATE",
-                &format!("[TRANSLATE] No translation produced for {video_id} ({elapsed} ms)"),
-            );
         }
+        let message = if lines > 0 {
+            format!("Translated {lines} lines from {language} for {video_id} in {elapsed} ms")
+        } else if failed {
+            format!("No translation produced for {video_id} ({elapsed} ms)")
+        } else {
+            format!("Nothing to translate for {video_id} (detected {language}, {elapsed} ms)")
+        };
+        crate::log::log_event("info", "TRANSLATE", &format!("[TRANSLATE] {message}"));
         self.translation_flight.complete(video_id, Some(payload.clone()));
         payload
-    }
-
-    async fn attach_translation(
-        &self,
-        video_id: &str,
-        data: &Value,
-        meta: &TranslationLanguageMeta,
-    ) -> Value {
-        let mut object = data.as_object().cloned().unwrap_or_default();
-        object.insert("translationLanguage".into(), meta.to_json());
-        if meta.is_excluded && !meta.force_translate {
-            object.insert("translationState".into(), json!("excluded"));
-            return Value::Object(object);
-        }
-        let payload = self
-            .resolve_translation_payload(video_id, data, &meta.detected_language)
-            .await;
-        let translated = payload
-            .get("translatedSyncedLyrics")
-            .and_then(|v| v.as_array())
-            .filter(|a| !a.is_empty());
-        match translated {
-            Some(lines) => {
-                object.insert(
-                    "translatedSyncedLyrics".into(),
-                    Value::Array(lines.clone()),
-                );
-                object.insert("translationState".into(), json!("ready"));
-            }
-            None => {
-                object.insert(
-                    "translationState".into(),
-                    json!(if meta.is_likely_non_english { "pending" } else { "skipped" }),
-                );
-            }
-        }
-        Value::Object(object)
-    }
-
-    async fn attach_cached_translation(
-        &self,
-        video_id: &str,
-        data: &Value,
-        meta: &TranslationLanguageMeta,
-    ) -> Value {
-        let mut object = data.as_object().cloned().unwrap_or_default();
-        object.insert("translationLanguage".into(), meta.to_json());
-        if meta.is_excluded && !meta.force_translate {
-            object.insert("translationState".into(), json!("excluded"));
-            return Value::Object(object);
-        }
-        let cached = self.translation_cache.get(video_id).await;
-        let lines = cached
-            .as_ref()
-            .and_then(|entry| entry.get("data"))
-            .and_then(|data| data.get("translatedSyncedLyrics"))
-            .and_then(|v| v.as_array())
-            .filter(|a| !a.is_empty())
-            .cloned();
-        match lines {
-            Some(lines) => {
-                crate::log::log_event(
-                    "info",
-                    "TRANSLATE",
-                    &format!(
-                        "[TRANSLATE] Cache hit for {video_id} ({} lines, 0 ms)",
-                        lines.len()
-                    ),
-                );
-                object.insert("translatedSyncedLyrics".into(), Value::Array(lines));
-                object.insert("translationState".into(), json!("ready"));
-            }
-            None => {
-                object.insert(
-                    "translationState".into(),
-                    json!(if meta.is_likely_non_english { "pending" } else { "skipped" }),
-                );
-            }
-        }
-        Value::Object(object)
     }
 
     /// `attachTranslationForDelivery(videoId, data, options)`.
@@ -496,7 +404,18 @@ impl Pipeline {
         data: &Value,
         options: &FetchOptions,
     ) -> Value {
-        let meta = self.translation_meta(data, &options.excluded_languages);
+        let mut meta = self.translation_meta(data, &options.excluded_languages);
+        let payload = self.resolve_translation_payload(video_id, data).await;
+        // The language is only known once the service has seen the lyrics.
+        if let Some(language) = payload
+            .get("detectedLanguage")
+            .and_then(|v| v.as_str())
+            .filter(|language| !language.is_empty())
+        {
+            meta.set_detected_language(language);
+        }
+        let mut object = data.as_object().cloned().unwrap_or_default();
+        object.insert("translationLanguage".into(), meta.to_json());
         if meta.is_excluded && !meta.force_translate {
             crate::log::log_event(
                 "info",
@@ -506,33 +425,23 @@ impl Pipeline {
                     meta.detected_language
                 ),
             );
-            let mut object = data.as_object().cloned().unwrap_or_default();
-            object.insert("translationLanguage".into(), meta.to_json());
             object.insert("translationState".into(), json!("excluded"));
             return Value::Object(object);
         }
-        if meta.is_likely_non_english {
-            crate::log::log_event(
-                "info",
-                "TRANSLATE",
-                &format!(
-                    "[TRANSLATE] {video_id}: {} eligible line(s), detected {}",
-                    meta.eligible_line_count,
-                    if meta.detected_language.is_empty() {
-                        "unknown"
-                    } else {
-                        &meta.detected_language
-                    }
-                ),
-            );
-            self.attach_translation(video_id, data, &meta).await
-        } else {
-            crate::log::log_debug(
-                "TRANSLATE",
-                &format!("[TRANSLATE] {video_id}: likely English, cache lookup only"),
-            );
-            self.attach_cached_translation(video_id, data, &meta).await
-        }
+        let translated = payload
+            .get("translatedSyncedLyrics")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty());
+        let state = match translated {
+            Some(lines) => {
+                object.insert("translatedSyncedLyrics".into(), Value::Array(lines.clone()));
+                "ready"
+            }
+            None if payload.get("failed") == Some(&Value::Bool(true)) => "pending",
+            None => "skipped",
+        };
+        object.insert("translationState".into(), json!(state));
+        Value::Object(object)
     }
 
     // ----- LRCLIB search ------------------------------------------------
@@ -1554,26 +1463,9 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// Indonesian for the whole song, but "English" for any single line.
-    struct DetectIdForWholeSong;
-
-    impl crate::romanization::Romanizer for DetectIdForWholeSong {
-        fn detect_language(&self, text: &str) -> Option<String> {
-            Some(if text.contains('\n') { "id" } else { "en" }.into())
-        }
-        fn romanize_japanese(&self, _text: &str) -> Option<String> {
-            None
-        }
-        fn romanize_korean(&self, _text: &str) -> Option<String> {
-            None
-        }
-        fn romanize_chinese(&self, _text: &str) -> Option<String> {
-            None
-        }
-    }
-
+    /// The service, not a local detector, says what language the song is in.
     #[tokio::test]
-    async fn foreign_song_translates_every_line() {
+    async fn uses_the_language_reported_by_the_service() {
         let dir = std::env::temp_dir().join(format!(
             "lyrics-pipeline-song-language-{}",
             crate::cache::now_ms()
@@ -1586,14 +1478,18 @@ mod tests {
             ),
             (
                 "/translate_a/single",
-                json!([[["[[LYRICS_LINE_0000]] I miss\n[[LYRICS_LINE_0001]] you\n[[LYRICS_LINE_0002]] yeah"]]])
-                    .to_string(),
+                json!([
+                    [["[[LYRICS_LINE_0000]] I miss\n[[LYRICS_LINE_0001]] you\n[[LYRICS_LINE_0002]] yeah"]],
+                    null,
+                    "id"
+                ])
+                .to_string(),
             ),
         ])
         .await;
         let naming = Arc::new(CacheNaming::new());
         let pipeline = Pipeline::new(
-            Arc::new(DetectIdForWholeSong),
+            Arc::new(crate::romanization::NoopRomanizer),
             LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
             TranslateClient::new(format!("{mock}/translate_a")),
@@ -1605,10 +1501,22 @@ mod tests {
             .fetch_lyrics("id", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
             .await;
         let data = result.data.unwrap();
+        assert_eq!(data["translationState"], json!("ready"));
+        assert_eq!(data["translationLanguage"]["detectedLanguage"], json!("id"));
         // "yeah" comes back unchanged, so it gets no duplicate translation.
-        let translated = data["translatedSyncedLyrics"].as_array().unwrap();
-        assert_eq!(translated.len(), 2);
-        assert_eq!(translated[1]["text"], json!("you"));
+        assert_eq!(data["translatedSyncedLyrics"].as_array().unwrap().len(), 2);
+
+        // Exclusions apply to the reported language, also from the cache.
+        let options = FetchOptions {
+            excluded_languages: vec!["id".into()],
+            ..Default::default()
+        };
+        let result = pipeline
+            .fetch_lyrics("id", "Artist", "Song", "", 200.0, None, &options)
+            .await;
+        let data = result.data.unwrap();
+        assert_eq!(data["translationState"], json!("excluded"));
+        assert!(data.get("translatedSyncedLyrics").is_none());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

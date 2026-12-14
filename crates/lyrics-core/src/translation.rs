@@ -6,10 +6,30 @@ use std::sync::Arc;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::text::{has_chinese, has_japanese, has_korean};
+
 /// `client` ids, tried in order. Google started answering `client=gtx` with
 /// HTTP 429 in September 2026. This is not a supported public API, so these
 /// can be blocked too; the warning in the log will say so.
 const CLIENT_IDS: [&str; 2] = ["dict-chrome-ex", "at"];
+
+/// Result of one request.
+struct Translation {
+    text: String,
+    /// Source language the service detected, e.g. `ja`; empty if not reported.
+    language: String,
+}
+
+/// Result of translating a batch of lines.
+#[derive(Debug, Default)]
+pub struct TranslatedLines {
+    /// One entry per input line; empty where no translation came back.
+    pub lines: Vec<String>,
+    /// Source language the service detected for most of the text.
+    pub language: String,
+    /// A request failed, so the result may be incomplete.
+    pub failed: bool,
+}
 
 #[derive(Debug)]
 enum TranslateError {
@@ -40,18 +60,20 @@ impl TranslateClient {
 
     /// `translateTextToEnglish(text)`.
     pub async fn translate_text_to_english(&self, text: &str) -> String {
-        self.try_translate(text).await.unwrap_or_else(|error| {
-            log_failure(&error);
-            String::new()
-        })
+        match self.request(text).await {
+            // Unchanged means it was already English.
+            Ok(result) if result.text.to_lowercase() != text.trim().to_lowercase() => result.text,
+            Ok(_) => String::new(),
+            Err(error) => {
+                log_failure(&error);
+                String::new()
+            }
+        }
     }
 
-    /// `Ok("")` means there is nothing to show (blank or already English).
-    async fn try_translate(&self, text: &str) -> Result<String, TranslateError> {
+    /// Translates to English and lets the service detect the source language.
+    async fn request(&self, text: &str) -> Result<Translation, TranslateError> {
         let normalized = text.trim();
-        if normalized.is_empty() {
-            return Ok(String::new());
-        }
         let url = format!("{}/single", self.base_url.trim_end_matches('/'));
         let mut refused = Vec::new();
         for client_id in CLIENT_IDS {
@@ -98,18 +120,25 @@ impl TranslateClient {
                 .collect::<String>()
                 .trim()
                 .to_string();
-            if translated.to_lowercase() == normalized.to_lowercase() {
-                return Ok(String::new());
-            }
-            return Ok(translated);
+            // `zh-CN` -> `zh`, to match the excluded-language codes.
+            let language = data
+                .get(2)
+                .and_then(|v| v.as_str())
+                .and_then(|code| code.split('-').next())
+                .unwrap_or("")
+                .to_lowercase();
+            return Ok(Translation {
+                text: translated,
+                language,
+            });
         }
         Err(TranslateError::Unavailable(refused.join(", ")))
     }
 
     /// `translateLinesToEnglish(lines)`.
-    pub async fn translate_lines_to_english(&self, lines: &[String]) -> Vec<String> {
+    pub async fn translate_lines_to_english(&self, lines: &[String]) -> TranslatedLines {
         if lines.is_empty() {
-            return Vec::new();
+            return TranslatedLines::default();
         }
         let marker_for_index = |index: usize| format!("[[LYRICS_LINE_{index:04}]]");
         const CHUNK_MAX_CHARS: usize = 1200;
@@ -133,10 +162,15 @@ impl TranslateClient {
         let out = Arc::new(parking_lot::Mutex::new(vec![String::new(); lines.len()]));
         // Set once the service refuses us, so we stop sending requests.
         let unavailable = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        // (language, number of lines) for each chunk.
+        let votes = Arc::new(parking_lot::Mutex::new(Vec::<(String, usize)>::new()));
 
         let translate_chunk = |indices: Vec<usize>| {
             let out = Arc::clone(&out);
             let unavailable = Arc::clone(&unavailable);
+            let failed = Arc::clone(&failed);
+            let votes = Arc::clone(&votes);
             let lines = lines.to_vec();
             let this = self.clone();
             async move {
@@ -145,14 +179,18 @@ impl TranslateClient {
                     .map(|&index| format!("{} {}", marker_for_index(index), lines[index]))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let translated = match this.try_translate(&joined).await {
+                let translated = match this.request(&joined).await {
                     Ok(translated) => translated,
                     Err(error) => {
+                        failed.store(true, Ordering::Relaxed);
                         note_failure(&error, &unavailable);
                         return;
                     }
                 };
-                let Some(parts) = split_marked_translation(&translated, indices.len()) else {
+                if !translated.language.is_empty() {
+                    votes.lock().push((translated.language, indices.len()));
+                }
+                let Some(parts) = split_marked_translation(&translated.text, indices.len()) else {
                     return;
                 };
                 let mut guard = out.lock();
@@ -187,7 +225,8 @@ impl TranslateClient {
             guard
                 .iter()
                 .enumerate()
-                .filter(|(_, value)| value.is_empty())
+                // Still in CJK: the chunk was detected as another language.
+                .filter(|(_, value)| value.is_empty() || is_cjk(value))
                 .map(|(index, _)| index)
                 .collect()
         };
@@ -197,14 +236,22 @@ impl TranslateClient {
             if unavailable.load(Ordering::Relaxed) {
                 break;
             }
-            match self.try_translate(&lines[line_index]).await {
-                Ok(translated) => out.lock()[line_index] = translated,
-                Err(error) => note_failure(&error, &unavailable),
+            match self.request(&lines[line_index]).await {
+                Ok(translated) => out.lock()[line_index] = translated.text,
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    note_failure(&error, &unavailable);
+                }
             }
         }
 
-        let result = out.lock().clone();
-        result
+        let lines = out.lock().clone();
+        let language = majority_language(&votes.lock());
+        TranslatedLines {
+            lines,
+            language,
+            failed: failed.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -231,6 +278,25 @@ fn split_marked_translation(translated: &str, expected: usize) -> Option<Vec<(us
         Some((line_index, translated[start..end].trim()))
     });
     Some(parts.collect())
+}
+
+fn is_cjk(text: &str) -> bool {
+    has_japanese(text) || has_korean(text) || has_chinese(text)
+}
+
+fn majority_language(votes: &[(String, usize)]) -> String {
+    let total = |language: &str| -> usize {
+        votes
+            .iter()
+            .filter(|(voted, _)| voted == language)
+            .map(|(_, lines)| lines)
+            .sum()
+    };
+    votes
+        .iter()
+        .max_by_key(|(language, _)| total(language))
+        .map(|(language, _)| language.clone())
+        .unwrap_or_default()
 }
 
 fn log_failure(error: &TranslateError) {
@@ -283,8 +349,10 @@ mod tests {
         assert_eq!(split_marked_translation(translated, 3), None);
     }
 
-    /// Answers 200 to `accepted` client ids and 429 to everything else.
-    async fn mock(accepted: &'static str) -> (TranslateClient, Arc<AtomicUsize>) {
+    const PLAIN: &str = r#"[[["translated"]],null,"ja"]"#;
+
+    /// Answers `body` to the `accepted` client id and 429 to everything else.
+    async fn mock(accepted: &'static str, body: &'static str) -> (TranslateClient, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -296,7 +364,7 @@ mod tests {
                 let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                 counter.fetch_add(1, Ordering::SeqCst);
                 let (status, body) = if request.contains(&format!("client={accepted}&")) {
-                    ("200 OK", r#"[[["translated"]]]"#)
+                    ("200 OK", body)
                 } else {
                     ("429 Too Many Requests", "<html>Sorry...</html>")
                 };
@@ -312,18 +380,30 @@ mod tests {
 
     #[tokio::test]
     async fn falls_back_to_the_next_client_id() {
-        let (client, hits) = mock("at").await;
+        let (client, hits) = mock("at", PLAIN).await;
         assert_eq!(client.translate_text_to_english("こんにちは").await, "translated");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn stops_sending_once_every_client_id_is_refused() {
-        let (client, hits) = mock("none").await;
+        let (client, hits) = mock("none", PLAIN).await;
         let lines: Vec<String> = (0..11).map(|i| format!("行 {i}")).collect();
         let out = client.translate_lines_to_english(&lines).await;
-        assert!(out.iter().all(String::is_empty));
+        assert!(out.failed && out.lines.iter().all(String::is_empty));
         // One chunk, two client ids, no line-by-line retries.
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn english_lines_cost_one_request() {
+        let body = r#"[[["[[LYRICS_LINE_0000]] hello\n[[LYRICS_LINE_0001]] goodbye"]],null,"en"]"#;
+        let (client, hits) = mock("dict-chrome-ex", body).await;
+        let lines = vec!["hello".to_string(), "goodbye".to_string()];
+        let out = client.translate_lines_to_english(&lines).await;
+        assert_eq!(out.language, "en");
+        assert_eq!(out.lines, lines);
+        assert!(!out.failed);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

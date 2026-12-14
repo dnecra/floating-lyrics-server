@@ -220,6 +220,14 @@ pub struct TranslationLanguageMeta {
 }
 
 impl TranslationLanguageMeta {
+    /// Applies the language reported by the translation service.
+    pub fn set_detected_language(&mut self, language: &str) {
+        self.detected_language = language.to_string();
+        self.detection_counts = vec![(language.to_string(), 1)];
+        self.is_likely_non_english |= !matches!(language, "en" | "eng");
+        self.is_excluded = self.excluded_languages.iter().any(|l| l == language);
+    }
+
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
         map.insert(
