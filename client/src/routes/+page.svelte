@@ -62,6 +62,39 @@
 		consoleVisuals.toggleBlur = toggleBlur;
 		consoleVisuals.toggleFancy = toggleFancy;
 
+		// Alt+Shift+F is the wrapper's "hand the mouse back" hold: keep the
+		// controls open while it is held. The wrapper polls the same combo (it
+		// also breaks click-through) and mirrors it through the hook above.
+		const pressed = new Set<string>();
+		const holdCombo = () =>
+			pressed.has('KeyF') &&
+			(pressed.has('AltLeft') || pressed.has('AltRight')) &&
+			(pressed.has('ShiftLeft') || pressed.has('ShiftRight')) &&
+			!pressed.has('ControlLeft') &&
+			!pressed.has('ControlRight') &&
+			!pressed.has('MetaLeft') &&
+			!pressed.has('MetaRight');
+		const onKeyDown = (event: KeyboardEvent) => {
+			pressed.add(event.code);
+			const editable =
+				event.target instanceof Element &&
+				!!event.target.closest('input, textarea, select, [contenteditable="true"]');
+			if (editable || !holdCombo()) return;
+			event.preventDefault();
+			holdControls = true;
+		};
+		const onKeyUp = (event: KeyboardEvent) => {
+			pressed.delete(event.code);
+			if (!holdCombo()) holdControls = false;
+		};
+		const onWindowBlur = () => {
+			pressed.clear();
+			holdControls = false;
+		};
+		document.addEventListener('keydown', onKeyDown, true);
+		document.addEventListener('keyup', onKeyUp, true);
+		window.addEventListener('blur', onWindowBlur);
+
 		const disconnectServer = server.connect();
 		// Wheel resizes the text instead of scrolling: 4px steps, kept inside the
 		// limits the current lyric width allows (see lyric-limits.ts). Wheel down = smaller.
@@ -78,6 +111,9 @@
 			if (consoleWindow.toggleLyrics === toggleLyrics) delete consoleWindow.toggleLyrics;
 			delete consoleWindow.__floatingLyricsHold;
 			holdControls = false;
+			document.removeEventListener('keydown', onKeyDown, true);
+			document.removeEventListener('keyup', onKeyUp, true);
+			window.removeEventListener('blur', onWindowBlur);
 			if (consoleVisuals.toggleBlur === toggleBlur) delete consoleVisuals.toggleBlur;
 			if (consoleVisuals.toggleFancy === toggleFancy) delete consoleVisuals.toggleFancy;
 			root.classList.remove('dev-no-blur', 'dev-no-fancy');
