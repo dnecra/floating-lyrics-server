@@ -32,7 +32,7 @@ use crate::romanization::{
     attach_romanization_payload, build_romanized_lyrics_data, is_romanizable_lyrics_data,
     Romanizer,
 };
-use crate::translation::TranslateClient;
+use crate::translation::{TranslateClient, TranslatedLine};
 
 pub type Broadcast = Arc<dyn Fn(Value) + Send + Sync>;
 
@@ -290,7 +290,6 @@ impl Pipeline {
         get_translation_language_meta(self.romanizer.as_ref(), data, excluded)
     }
 
-    /// `song_language` is the language detected for the lyrics as a whole.
     async fn build_translated_lyrics_data(&self, data: &Value) -> Value {
         let normalized = normalize_lyrics_data_for_cache(data);
         let synced_source = data
@@ -303,8 +302,8 @@ impl Pipeline {
         if synced_lines.is_empty() {
             return json!({});
         }
-        // Every lyric line is sent; the service detects the language, and
-        // English lines come back unchanged.
+        // Every lyric line is sent; the service detects the language of each,
+        // and English lines come back with nothing to show.
         let eligible: Vec<&SyncedLine> = synced_lines
             .iter()
             .filter(|line| is_eligible_translation_line(&line.text))
@@ -316,26 +315,20 @@ impl Pipeline {
         let result = self.translate.translate_lines_to_english(&texts).await;
         let mut translated_synced = Vec::new();
         for (index, line) in eligible.iter().enumerate() {
-            let translated = result
-                .lines
-                .get(index)
-                .map(|t| t.trim().to_string())
-                .unwrap_or_default();
-            if translated.is_empty()
-                || translated.to_lowercase() == line.text.trim().to_lowercase()
-            {
+            let Some(translated) = result.lines.get(index).filter(|t| !t.text.is_empty()) else {
                 continue;
-            }
+            };
             translated_synced.push(json!({
                 "time": line.time,
-                "text": translated,
+                "text": translated.text,
                 "sourceIndex": line.source_index,
             }));
         }
         json!({
             "translatedSyncedLyrics": translated_synced,
-            "detectedLanguage": result.language,
+            "detectedLanguage": song_language(&result.lines),
             "failed": result.failed,
+            "revision": TRANSLATION_REVISION,
         })
     }
 
@@ -346,7 +339,11 @@ impl Pipeline {
             let valid = cached_hash.map(|h| h == hash).unwrap_or(true);
             if valid {
                 if let Some(data) = cached.get("data") {
-                    if data.is_object() {
+                    // Redo results saved by older logic. Ones without a
+                    // `detectedLanguage` predate revisions and are kept.
+                    let stale = data.get("detectedLanguage").is_some()
+                        && data.get("revision") != Some(&json!(TRANSLATION_REVISION));
+                    if data.is_object() && !stale {
                         let lines = translated_line_count(data);
                         crate::log::log_event(
                             "info",
@@ -1074,6 +1071,34 @@ fn lrc_line_count(value: Option<&Value>) -> usize {
     }
 }
 
+/// Bump when saved translations need to be redone.
+const TRANSLATION_REVISION: u32 = 3;
+
+/// The song's language, for display and exclusions: the most common one among
+/// the translated lines, so a Spanish/English song is `es`.
+fn song_language(lines: &[TranslatedLine]) -> String {
+    let most_common = |foreign_only: bool| {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for line in lines {
+            let foreign = !line.text.is_empty() && line.language != "en";
+            if line.language.is_empty() || (foreign_only && !foreign) {
+                continue;
+            }
+            match counts.iter_mut().find(|(l, _)| *l == line.language) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((line.language.as_str(), 1)),
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(language, _)| language.to_string())
+    };
+    most_common(true)
+        .or_else(|| most_common(false))
+        .unwrap_or_default()
+}
+
 fn translated_line_count(data: &Value) -> usize {
     data.get("translatedSyncedLyrics")
         .and_then(|value| value.as_array())
@@ -1216,8 +1241,8 @@ mod tests {
                 .to_string(),
             ),
             (
-                "/translate_a/single",
-                json!([[["[[LYRICS_LINE_0000]] hola amigo traducido"]]]).to_string(),
+                "/translate_a/t",
+                json!([["hola amigo traducido", "es"]]).to_string(),
             ),
         ])
         .await;
@@ -1389,8 +1414,8 @@ mod tests {
                 "syncedLyrics": "[00:01.00] lrclib line"
             }])),
             (
-                "/translate_a/single",
-                json!([[["[[LYRICS_LINE_0000]] hola"]]]).to_string(),
+                "/translate_a/t",
+                json!([["hola", "es"]]).to_string(),
             ),
         ])
         .await;
@@ -1435,8 +1460,8 @@ mod tests {
                 "[00:01.00] <00:01.00> こんにちは\n[00:02.00] <00:02.00> 世界".to_string(),
             ),
             (
-                "/translate_a/single",
-                json!([[["[[LYRICS_LINE_0000]] hello\n[[LYRICS_LINE_0001]] world"]]]).to_string(),
+                "/translate_a/t",
+                json!([["hello", "ja"], ["world", "ja"]]).to_string(),
             ),
         ])
         .await;
@@ -1463,56 +1488,70 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// The service, not a local detector, says what language the song is in.
+    /// Mostly English with some Spanish: the Spanish lines must be translated,
+    /// even if an older whole-song result was cached.
     #[tokio::test]
-    async fn uses_the_language_reported_by_the_service() {
+    async fn bilingual_song_translates_the_other_language() {
         let dir = std::env::temp_dir().join(format!(
-            "lyrics-pipeline-song-language-{}",
+            "lyrics-pipeline-bilingual-{}",
             crate::cache::now_ms()
         ));
         let mock = spawn_mock(vec![
             lrc_red_search_route("GBAYE9200070"),
             (
                 "/s/GBAYE9200070.lrc",
-                "[00:01.00] aku rindu\n[00:02.00] kamu\n[00:03.00] yeah".to_string(),
+                "[00:01.00] stay with me\n[00:02.00] te quiero\n[00:03.00] all night\n[00:04.00] ven aqui\n[00:05.00] one more time"
+                    .to_string(),
             ),
             (
-                "/translate_a/single",
+                "/translate_a/t",
                 json!([
-                    [["[[LYRICS_LINE_0000]] I miss\n[[LYRICS_LINE_0001]] you\n[[LYRICS_LINE_0002]] yeah"]],
-                    null,
-                    "id"
+                    ["stay with me", "en"],
+                    ["I love you", "es"],
+                    ["all night", "en"],
+                    ["come here", "es"],
+                    ["one more time", "en"]
                 ])
                 .to_string(),
             ),
         ])
         .await;
         let naming = Arc::new(CacheNaming::new());
+        let translations = Arc::new(TranslationCache::new(&dir, 300, Arc::clone(&naming)));
+        translations
+            .set(
+                "cuco",
+                &json!({ "translatedSyncedLyrics": [], "detectedLanguage": "en" }),
+                None,
+            )
+            .await;
         let pipeline = Pipeline::new(
             Arc::new(crate::romanization::NoopRomanizer),
             LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
             TranslateClient::new(format!("{mock}/translate_a")),
             Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(TranslationCache::new(&dir, 300, naming)),
+            Arc::new(RomanizationCache::new(&dir, 300, naming)),
+            translations,
         );
         let result = pipeline
-            .fetch_lyrics("id", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
+            .fetch_lyrics("cuco", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
             .await;
         let data = result.data.unwrap();
         assert_eq!(data["translationState"], json!("ready"));
-        assert_eq!(data["translationLanguage"]["detectedLanguage"], json!("id"));
-        // "yeah" comes back unchanged, so it gets no duplicate translation.
-        assert_eq!(data["translatedSyncedLyrics"].as_array().unwrap().len(), 2);
+        assert_eq!(data["translationLanguage"]["detectedLanguage"], json!("es"));
+        let translated = data["translatedSyncedLyrics"].as_array().unwrap();
+        assert_eq!(translated.len(), 2);
+        assert_eq!(translated[0]["text"], json!("I love you"));
+        assert_eq!(translated[1]["sourceIndex"], json!(3));
 
-        // Exclusions apply to the reported language, also from the cache.
+        // Exclusions apply to the foreign language, also from the cache.
         let options = FetchOptions {
-            excluded_languages: vec!["id".into()],
+            excluded_languages: vec!["es".into()],
             ..Default::default()
         };
         let result = pipeline
-            .fetch_lyrics("id", "Artist", "Song", "", 200.0, None, &options)
+            .fetch_lyrics("cuco", "Artist", "Song", "", 200.0, None, &options)
             .await;
         let data = result.data.unwrap();
         assert_eq!(data["translationState"], json!("excluded"));
@@ -1532,8 +1571,8 @@ mod tests {
                     "syncedLyrics": word_synced_lrc()
                 }])),
                 (
-                    "/translate_a/single",
-                    json!([[["[[LYRICS_LINE_0000]] hola"]]]).to_string(),
+                    "/translate_a/t",
+                    json!([["hola", "es"]]).to_string(),
                 ),
             ],
         )

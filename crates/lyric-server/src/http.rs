@@ -355,7 +355,22 @@ async fn api_image_proxy(State(state): State<Arc<AppState>>, uri: Uri) -> Respon
     }
 }
 
-async fn lyrics_page(State(state): State<Arc<AppState>>) -> Response {
+async fn lyrics_page(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    // The Svelte client can be deployed under /lyrics/: prefer it over the
+    // legacy lyrics.html page when present.
+    let client_index = state.config.public_dir.join("lyrics").join("index.html");
+    if tokio::fs::metadata(&client_index)
+        .await
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return serve_static(&state.config.public_dir, &method, &uri, &headers).await;
+    }
     match state.lyrics_page.get().await {
         Ok(html) => (
             StatusCode::OK,
