@@ -40,8 +40,10 @@
 	}
 }
 
-/* Legacy mobile sizing (<= 767px): clamp(16, min(vw*0.09, vh*0.12) - 8, 48) + 16 + 4. */
-@media (max-width: 767px) {
+/* Legacy mobile sizing (<= 767px): clamp(16, min(vw*0.09, vh*0.12) - 8, 48) + 16 + 4.
+   Coarse pointers only: a narrow desktop window (or one with devtools docked) must
+   keep the desktop scale, or every line shrinks by a different amount to fit. */
+@media (max-width: 767px) and (pointer: coarse) {
 	:root {
 		--lyric-size: calc(clamp(16px, min(9vw, 12vh) - 8px, 48px) + 20px);
 	}

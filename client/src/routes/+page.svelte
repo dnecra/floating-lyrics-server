@@ -132,15 +132,13 @@
 
 	// Playback-driven visibility: the server reports paused, stopped and lost
 	// media sessions alike as isPaused, so the whole body fades out with
-	// playback and comes back when it resumes. Gated on the socket being open,
-	// so an unreachable server leaves the page visible instead of hiding it.
+	// playback and comes back when it resumes. The body starts hidden (app.html),
+	// so a page load with nothing playing never flashes the window first.
 	// The console/tray toggle still works in between; this only runs when the
 	// playback state itself changes.
 	$effect(() => {
-		document.body.classList.toggle(
-			'lyrics-window-hidden',
-			server.status === 'open' && server.paused
-		);
+		const playing = server.status === 'open' && !server.paused;
+		document.body.classList.toggle('lyrics-window-hidden', !playing);
 	});
 	const showRoma = $derived(
 		settings.romanizationMode === 'both' || settings.romanizationMode === 'romanized'

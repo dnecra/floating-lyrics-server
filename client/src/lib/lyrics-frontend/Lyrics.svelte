@@ -727,15 +727,16 @@
 					{@const text = line.text?.trim() ? line.text : (line.words?.map((w) => w.text).join('') ?? '')}
 					{@const rest = !!line.blank}
 					{@const romanized = !rest && showRoma && !!line.roma}
-					<div class="line" class:unlit={synced && i !== voice} class:romanized class:past-blank={manual === null && i < cutoff} class:spent={rest && lyricMode === 'scroll' && manual === null && i < current}>
+					<div class="line" class:unlit={synced && i !== voice} class:romanized class:past-blank={manual === null && i < cutoff} class:spent={rest && lyricMode === 'scroll' && manual === null && i < current - 1}>
 							{#if romanized}
 								<p class="sub roma" in:reveal={{ open: true }} out:reveal={{ open: false }}>{@render boxes(line.roma ?? '', 80, lit)}</p>
 							{/if}
 							<p class="text">
 								{#if rest}
 									{@const counts = lyricMode === 'scroll' && !!lines[i + 1] && lines[i + 1].t - line.t > COUNTDOWN_MIN_BLANK_MS}
-									<!-- the line just left keeps its lit dots while it fades out -->
-									{@const dots = counts && (i === current || i === current - 1) ? countdownDots(lines[i + 1].t, elapsedMs) : 0}
+									<!-- the active blank shows the countdown; once the next line takes over it turns back into the note
+									     and stays for one more line change, so the new active line is not left at the top -->
+									{@const dots = counts && i === current ? countdownDots(lines[i + 1].t, elapsedMs) : 0}
 									<span class="interlude" class:counting={dots > 0}>
 										<span class="word note" data-delay={delay(0, 1)} role="img" aria-label="Instrumental">♪</span>
 										{#if counts}
