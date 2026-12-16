@@ -99,13 +99,13 @@ jobs:
       run: |
         New-Item -ItemType Directory -Force -Path dist | Out-Null
         # Floating Lyrics downloads the first .exe asset of the latest release.
-        Copy-Item target/release/lyric-server.exe dist/lyrics-server-x64.exe
+        Copy-Item target/release/lyric-server.exe dist/floating-lyrics-server.exe
 
         # 7-Zip ships with windows-latest; fall back to its install path if it is not on PATH.
         $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
         if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
         Push-Location dist
-        & $sevenZip a -t7z -mx=9 lyrics-server-x64.7z lyrics-server-x64.exe
+        & $sevenZip a -t7z -mx=9 floating-lyrics-server.7z floating-lyrics-server.exe
         Pop-Location
 
         Get-ChildItem dist -File | Select-Object Name, Length | Format-Table -AutoSize
@@ -116,8 +116,8 @@ jobs:
       run: |
         $dir = "smoke"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        Copy-Item dist/lyrics-server-x64.exe $dir
-        $p = Start-Process -FilePath "$dir/lyrics-server-x64.exe" -WorkingDirectory $dir -PassThru `
+        Copy-Item dist/floating-lyrics-server.exe $dir
+        $p = Start-Process -FilePath "$dir/floating-lyrics-server.exe" -WorkingDirectory $dir -PassThru `
           -RedirectStandardOutput "smoke.out" -RedirectStandardError "smoke.err"
         $ok = $false
         try {
@@ -149,5 +149,5 @@ jobs:
         generate_release_notes: true
         fail_on_unmatched_files: true
         files: |
-          dist/lyrics-server-x64.exe
-          dist/lyrics-server-x64.7z
+          dist/floating-lyrics-server.exe
+          dist/floating-lyrics-server.7z
