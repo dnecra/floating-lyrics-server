@@ -70,6 +70,7 @@
 	let hideTimer: ReturnType<typeof setTimeout> | undefined;
 	let waitingSince = 0;
 	let shownAt = 0;
+	let lastKind: 'loading' | 'candidate' = 'loading';
 	let noticeTitle = 'Loading lyrics';
 	let noticeSub = '';
 	const SHOW_AFTER = 180; // ms of waiting before the loader appears
@@ -85,20 +86,29 @@
 		noticeTitle = candidate ? 'Changing lyrics' : 'Loading lyrics';
 		noticeSub =
 			candidate && info.totalCandidates != null
-				? `${(((info.candidateOffset ?? -1) + 1) % info.totalCandidates) + 1}/${info.totalCandidates}`
+				? info.totalCandidates <= 1
+					? 'No other lyrics found'
+					: `${(((info.candidateOffset ?? -1) + 1) % info.totalCandidates) + 1}/${info.totalCandidates}`
 				: '';
 		if (!waiting) {
 			if (!waitingSince) return;
 			waitingSince = 0;
 			clearTimeout(showTimer);
-			if (loaderOn) {
-				clearTimeout(hideTimer);
+			clearTimeout(hideTimer);
+			// only one version: say so, even when the answer came too fast to show a loader
+			if (lastKind === 'candidate' && info.state !== 'failed' && info.totalCandidates != null && info.totalCandidates <= 1) {
+				loaderTitle = 'Changing lyrics';
+				loaderSub = 'No other lyrics found';
+				loaderOn = true;
+				hideTimer = setTimeout(() => (loaderOn = false), 1400);
+			} else if (loaderOn) {
 				hideTimer = setTimeout(() => (loaderOn = false), Math.max(0, MIN_SHOWN - (performance.now() - shownAt)));
 			}
 			return;
 		}
 		if (waitingSince) return; // already waiting: the text is read when it shows
 		waitingSince = performance.now();
+		lastKind = candidate ? 'candidate' : 'loading';
 		clearTimeout(hideTimer);
 		clearTimeout(showTimer);
 		showTimer = setTimeout(() => {
