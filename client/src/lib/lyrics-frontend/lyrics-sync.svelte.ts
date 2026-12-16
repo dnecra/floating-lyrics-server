@@ -18,6 +18,8 @@ export type LyricsFetchInfo = {
 	retryMax: number;
 	candidateOffset: number | null;
 	totalCandidates: number | null;
+	/** A candidate switch is in flight. */
+	candidatePending: boolean;
 	matchedCandidate: string;
 	/** How many alternative lyric versions have been applied for this song. */
 	cycle: number;
@@ -45,6 +47,7 @@ const EMPTY_FETCH_INFO: LyricsFetchInfo = {
 	retryMax: LYRICS_RETRY_DELAYS_MS.length,
 	candidateOffset: null,
 	totalCandidates: null,
+	candidatePending: false,
 	matchedCandidate: '',
 	cycle: 0,
 	revision: 0
@@ -292,7 +295,7 @@ export class LyricsSync {
 		url.search = params.toString();
 
 		const started = performance.now();
-		this.#setFetchInfo({ state: 'pending', http: '', ms: null });
+		this.#setFetchInfo({ state: 'pending', http: '', ms: null, candidatePending: true });
 		this.#options.onFetch?.(`candidate ${offset + 1} pending`);
 		try {
 			const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
@@ -313,6 +316,7 @@ export class LyricsSync {
 			const ok = response.ok && payload?.success === true;
 			this.#setFetchInfo({
 				state: ok ? 'done' : 'failed',
+				candidatePending: false,
 				http: `HTTP ${response.status}`,
 				ms: elapsed,
 				provider: payload?.provider ?? this.fetchInfo.provider,
@@ -326,7 +330,7 @@ export class LyricsSync {
 			if (request !== this.#candidateId) return;
 			this.#options.onFetch?.(`candidate failed: ${error}`);
 			this.#log(`candidate failed: ${error}`);
-			this.#setFetchInfo({ state: 'failed' });
+			this.#setFetchInfo({ state: 'failed', candidatePending: false });
 		}
 	}
 

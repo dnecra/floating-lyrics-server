@@ -20,34 +20,38 @@
 	let initialized = false;
 	const latest = () => ({ title, artist, album, cover });
 
-	// Transient loader: shown while the lyrics change, then gone again on its own.
-	let loaderText = $state('');
+	// Transient notice: only for finding another lyric candidate, never for plain loading.
+	let loaderSub = $state('');
 	let loaderOn = $state(false);
 	let loaderTimer: ReturnType<typeof setTimeout> | undefined;
-	let lastRevision = -1;
-	function flashLoader(text: string, hold = 1800) {
-		loaderText = text;
+	let pendingSince = 0;
+	function showNotice(subtitle: string) {
+		loaderSub = subtitle;
 		loaderOn = true;
 		clearTimeout(loaderTimer);
-		loaderTimer = setTimeout(() => (loaderOn = false), hold);
+	}
+	function hideNoticeSoon(delay = 700) {
+		clearTimeout(loaderTimer);
+		loaderTimer = setTimeout(() => (loaderOn = false), delay);
 	}
 	onDestroy(() => clearTimeout(loaderTimer));
 	$effect(() => {
 		const info = server.fetchInfo;
-		const loading = server.lyricsState === 'loading';
-		const parts: string[] = [];
-		if (info.totalCandidates != null) {
-			const index = Math.min((info.candidateOffset ?? 0) + 1, info.totalCandidates);
-			parts.push(`candidate ${index}/${info.totalCandidates}`);
+		if (info.candidatePending) {
+			if (pendingSince) return;
+			pendingSince = performance.now();
+			const target =
+				info.totalCandidates != null
+					? (((info.candidateOffset ?? -1) + 1) % info.totalCandidates) + 1
+					: null;
+			showNotice(target != null ? `${target}/${info.totalCandidates}` : '');
+			hideNoticeSoon(3000); // never linger if the request hangs
+		} else if (pendingSince) {
+			// keep it up for a moment even when the answer was instant
+			const left = Math.max(0, 700 - (performance.now() - pendingSince));
+			pendingSince = 0;
+			hideNoticeSoon(left);
 		}
-		if (info.cycle > 0) parts.push(`cycle ${info.cycle}`);
-		if (info.retry > 0) parts.push(`retry ${info.retry}/${info.retryMax}`);
-		const text = parts.join(' · ') || 'loading lyrics';
-		const changed = info.revision !== lastRevision;
-		lastRevision = info.revision;
-		// While loading, keep it up (but only for a moment); candidate swaps flash once more.
-		if (loading || info.state === 'pending') flashLoader(text);
-		else if (changed && info.cycle > 0) flashLoader(text, 1400);
 	});
 	$effect(() => {
 		songId; // Re-run only when the server identifies a different song.
@@ -136,10 +140,15 @@
 		</div>
 	{/if}
 	<div class="lyrics-loader" data-visible={loaderOn} aria-hidden={!loaderOn}>
-		<span class="loader-pill">
-			<span class="spinner" aria-hidden="true"></span>
-			<span>{loaderText}</span>
-		</span>
+		<div class="loader-card">
+			<div class="loader-cover" aria-hidden="true"></div>
+			<div class="song-text">
+				<p class="title">Changing lyrics</p>
+				{#if loaderSub}
+					<p class="artist">{loaderSub}</p>
+				{/if}
+			</div>
+		</div>
 	</div>
 </div>
 
@@ -293,24 +302,29 @@
 	.song-info[data-pos='right'] .lyrics-loader {
 		justify-content: flex-end;
 	}
-	.loader-pill {
-		display: inline-flex;
+	.loader-card {
+		display: flex;
 		align-items: center;
-		gap: 6px;
-		padding: 3px 9px;
-		border-radius: 999px;
-		background: rgba(18, 18, 18, 0.9);
-		border: 1px solid rgba(255, 255, 255, 0.1);
-		color: rgba(255, 255, 255, 0.92);
+		justify-content: center;
+		gap: clamp(16px, 0.833vw, 21px);
+		min-width: 0;
 	}
-	.spinner {
+	.song-info[data-pos='left'] .loader-card {
+		justify-content: flex-start;
+	}
+	.song-info[data-pos='right'] .loader-card {
+		flex-direction: row-reverse;
+		justify-content: flex-start;
+	}
+	/* the album-cover slot becomes a minimal circular spinner */
+	.loader-cover {
 		flex: none;
-		width: 7px;
-		height: 7px;
+		width: var(--dock-h);
+		height: var(--dock-h);
 		border-radius: 50%;
-		border: 1.5px solid currentColor;
-		border-top-color: transparent;
-		animation: spin 0.8s linear infinite;
+		border: 1.5px solid color-mix(in srgb, var(--ink) 22%, transparent);
+		border-top-color: var(--ink);
+		animation: spin 0.9s linear infinite;
 	}
 	@keyframes spin {
 		to {
@@ -323,7 +337,7 @@
 		.lyrics-loader[data-visible='true'] {
 			transition: none;
 		}
-		.spinner {
+		.loader-cover {
 			animation: none;
 		}
 	}

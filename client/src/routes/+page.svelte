@@ -34,11 +34,14 @@
 			hideLyrics?: () => void;
 			showLyrics?: () => void;
 			toggleLyrics?: () => void;
+			nextLyricsCandidate?: () => Promise<void>;
 			__floatingLyricsHold?: (held: boolean) => void;
 		};
 		consoleWindow.hideLyrics = hideLyrics;
 		consoleWindow.showLyrics = showLyrics;
 		consoleWindow.toggleLyrics = toggleLyrics;
+		// Switches to the next alternative lyrics version (same as the control bar button).
+		consoleWindow.nextLyricsCandidate = () => server.nextCandidate();
 		consoleWindow.__floatingLyricsHold = (held) => (holdControls = held);
 
 		// DevTools visual controls. These are runtime-only and do not touch saved settings.
@@ -109,6 +112,7 @@
 			if (consoleWindow.hideLyrics === hideLyrics) delete consoleWindow.hideLyrics;
 			if (consoleWindow.showLyrics === showLyrics) delete consoleWindow.showLyrics;
 			if (consoleWindow.toggleLyrics === toggleLyrics) delete consoleWindow.toggleLyrics;
+			delete consoleWindow.nextLyricsCandidate;
 			delete consoleWindow.__floatingLyricsHold;
 			holdControls = false;
 			document.removeEventListener('keydown', onKeyDown, true);
@@ -226,10 +230,6 @@
 			{hasSubs}
 			{hasWords}
 			onFontStep={(steps) => settings.stepFont(steps)}
-			onCandidate={() => void server.nextCandidate()}
-			candidate={server.fetchInfo.totalCandidates != null
-				? `${Math.min((server.fetchInfo.candidateOffset ?? 0) + 1, server.fetchInfo.totalCandidates)}/${server.fetchInfo.totalCandidates}`
-				: ''}
 			bind:karaoke={settings.karaoke}
 			bind:lyricAnimation={settings.lyricAnimation}
 			bind:lyricMode={settings.lyricMode}

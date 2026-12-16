@@ -221,10 +221,20 @@ impl Default for PlaybackStatus {
 }
 
 pub const PLAYING_SESSION_RANK: i32 = 300;
+/// A session that is mid track-switch. It is still the player the user is
+/// using, so it must outrank a merely paused session from another app.
+pub const CHANGING_SESSION_RANK: i32 = 250;
 pub const PAUSED_SESSION_RANK: i32 = 200;
 pub const STOPPED_SESSION_RANK: i32 = 150;
 pub const OPENED_SESSION_RANK: i32 = 100;
 pub const UNKNOWN_SESSION_RANK: i32 = 50;
+
+/// When `true`, a paused/stopped session is never reported while another
+/// session is actively playing, even if that playing session is filtered out
+/// (video, missing artist, artwork not readable yet, ...). In that case the
+/// poll reports "no session" instead of letting the idle player take over.
+/// Set to `false` to restore the old "fall back to the best paused session".
+pub const BLOCK_IDLE_SESSIONS_WHILE_ANOTHER_PLAYS: bool = true;
 
 pub const BROWSER_APP_HINTS: &[&str] = &[
     "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "iexplore", "browser",
@@ -309,6 +319,7 @@ pub fn rank_session(snapshot: &SessionSnapshot) -> Option<i32> {
     }
     Some(match snapshot.playback_status {
         PlaybackStatus::Playing => PLAYING_SESSION_RANK,
+        PlaybackStatus::Changing => CHANGING_SESSION_RANK,
         PlaybackStatus::Paused => PAUSED_SESSION_RANK,
         PlaybackStatus::Stopped => STOPPED_SESSION_RANK,
         PlaybackStatus::Opened => OPENED_SESSION_RANK,
@@ -316,7 +327,18 @@ pub fn rank_session(snapshot: &SessionSnapshot) -> Option<i32> {
     })
 }
 
+/// `Playing`, or `Changing` (the brief state while a player switches tracks).
+pub fn is_active_status(status: PlaybackStatus) -> bool {
+    matches!(status, PlaybackStatus::Playing | PlaybackStatus::Changing)
+}
+
 /// Picks the best session; ties favour the earlier candidate.
+///
+/// If the winner is not active (paused, stopped, ...) but some other session
+/// *is* active, that active session was filtered out or is momentarily
+/// unreadable. Falling back to the idle winner would make a paused player
+/// hijack the output, so `None` is returned instead (see
+/// [`BLOCK_IDLE_SESSIONS_WHILE_ANOTHER_PLAYS`]).
 pub fn select_best_session(snapshots: &[SessionSnapshot]) -> Option<usize> {
     let mut best: Option<(usize, i32)> = None;
     for (index, snapshot) in snapshots.iter().enumerate() {
@@ -327,7 +349,16 @@ pub fn select_best_session(snapshots: &[SessionSnapshot]) -> Option<usize> {
             }
         }
     }
-    best.map(|(index, _)| index)
+    let (best_index, _) = best?;
+    if BLOCK_IDLE_SESSIONS_WHILE_ANOTHER_PLAYS
+        && !is_active_status(snapshots[best_index].playback_status)
+        && snapshots
+            .iter()
+            .any(|snapshot| is_active_status(snapshot.playback_status))
+    {
+        return None;
+    }
+    Some(best_index)
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +551,83 @@ mod tests {
         let a = snapshot("Spotify.exe");
         let b = snapshot("Spotify.exe");
         assert_eq!(select_best_session(&[a, b]), Some(0));
+    }
+
+    fn with_status(app: &str, status: PlaybackStatus) -> SessionSnapshot {
+        let mut s = snapshot(app);
+        s.playback_status = status;
+        s
+    }
+
+    #[test]
+    fn playing_session_beats_paused_session_in_any_order() {
+        let playing = snapshot("Spotify.exe");
+        let paused = with_status("chrome.exe", PlaybackStatus::Paused);
+        assert_eq!(
+            select_best_session(&[paused.clone(), playing.clone()]),
+            Some(1)
+        );
+        assert_eq!(select_best_session(&[playing, paused]), Some(0));
+    }
+
+    #[test]
+    fn paused_session_is_not_reported_while_a_video_plays() {
+        let mut video = snapshot("chrome.exe");
+        video.media_playback_type = Some(MediaPlaybackType::Video);
+        let paused_music = with_status("Spotify.exe", PlaybackStatus::Paused);
+        assert_eq!(
+            select_best_session(&[video.clone(), paused_music.clone()]),
+            None
+        );
+        assert_eq!(select_best_session(&[paused_music, video]), None);
+    }
+
+    #[test]
+    fn paused_session_is_not_reported_while_playing_session_lacks_identity() {
+        // e.g. a track change or an ad where the artist is momentarily empty.
+        let mut gap = snapshot("Spotify.exe");
+        gap.artist = String::new();
+        let paused = with_status("chrome.exe", PlaybackStatus::Paused);
+        assert_eq!(select_best_session(&[gap.clone(), paused.clone()]), None);
+        assert_eq!(select_best_session(&[paused, gap]), None);
+    }
+
+    #[test]
+    fn paused_session_is_not_reported_while_browser_artwork_is_unreadable() {
+        // Browser session that is playing but whose artwork header could not
+        // be read in time this poll (no aspect ratio).
+        let mut browser = snapshot("chrome.exe");
+        browser.thumbnail_aspect_ratio = None;
+        let paused = with_status("Spotify.exe", PlaybackStatus::Paused);
+        assert_eq!(select_best_session(&[browser, paused]), None);
+    }
+
+    #[test]
+    fn changing_session_outranks_paused_session() {
+        let changing = with_status("Spotify.exe", PlaybackStatus::Changing);
+        let paused = with_status("chrome.exe", PlaybackStatus::Paused);
+        assert_eq!(rank_session(&changing), Some(CHANGING_SESSION_RANK));
+        assert_eq!(
+            select_best_session(&[paused.clone(), changing.clone()]),
+            Some(1)
+        );
+        assert_eq!(select_best_session(&[changing, paused]), Some(0));
+    }
+
+    #[test]
+    fn paused_session_is_still_reported_when_nothing_plays() {
+        let paused = with_status("Spotify.exe", PlaybackStatus::Paused);
+        let stopped = with_status("chrome.exe", PlaybackStatus::Stopped);
+        assert_eq!(select_best_session(&[paused.clone()]), Some(0));
+        assert_eq!(select_best_session(&[stopped, paused]), Some(1));
+    }
+
+    #[test]
+    fn two_playing_sessions_still_tie_to_the_earlier_one() {
+        let a = snapshot("Spotify.exe");
+        let b = snapshot("chrome.exe");
+        assert_eq!(select_best_session(&[a.clone(), b.clone()]), Some(0));
+        assert_eq!(select_best_session(&[b, a]), Some(0));
     }
 
     #[test]
