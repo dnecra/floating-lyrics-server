@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte';
+	import { fade } from 'svelte/transition';
 	import { server } from './connection.svelte.ts';
 	import type { Place } from '#lyrics/types';
 
@@ -15,10 +16,49 @@
 
 	// A song change uses a one-second fade: 500ms out, swap metadata,
 	// then 500ms back in. The old metadata stays mounted during the fade-out.
-	let shown = $state.raw({ title: '', artist: '', album: '', cover: '' });
+	type Metadata = { title: string; artist: string; album: string };
+	let shown = $state.raw<Metadata>({ title: '', artist: '', album: '' });
 	let transition = $state<'idle' | 'out' | 'in'>('idle');
 	let initialized = false;
-	const latest = () => ({ title, artist, album, cover });
+	let pending: Metadata | null = null;
+	const latest = (): Metadata => ({ title, artist, album });
+
+	// A partial payload (a title that arrives a message late, say) must never blank the
+	// card: a field only replaces what is on screen once it actually has a value.
+	function commit(next: Metadata) {
+		const merged = {
+			title: next.title || shown.title,
+			artist: next.artist || shown.artist,
+			album: next.album || shown.album
+		};
+		if (merged.title !== shown.title || merged.artist !== shown.artist || merged.album !== shown.album) shown = merged;
+	}
+
+	// The album cover is swapped only once the picture has loaded, so the box never goes
+	// empty between songs; the old and new pictures cross-fade instead.
+	let displayCover = $state('');
+	let wantedCover = '';
+	$effect(() => {
+		const next = cover;
+		untrack(() => {
+			if (next === wantedCover) return;
+			wantedCover = next;
+			if (!next) {
+				displayCover = '';
+				return;
+			}
+			const image = new Image();
+			image.onload = () => {
+				if (wantedCover === next) displayCover = next;
+			};
+			image.onerror = () => {
+				if (wantedCover !== next) return;
+				failed = next;
+				displayCover = '';
+			};
+			image.src = next;
+		});
+	});
 
 	// Transient notice: only for finding another lyric candidate, never for plain loading.
 	let loaderSub = $state('');
@@ -63,11 +103,11 @@
 			return () => cancelAnimationFrame(frame);
 		}
 
-		failed = '';
 		transition = 'out';
 		let finishTimer: ReturnType<typeof setTimeout>;
 		const swapTimer = setTimeout(() => {
-			shown = latest(); // read at swap time, not when the song changed
+			commit(latest()); // read at swap time, not when the song changed
+			pending = null; // anything queued before this swap is in it already
 			transition = 'in';
 			finishTimer = setTimeout(() => { transition = 'idle'; ready = true; }, 500);
 		}, 500);
@@ -78,13 +118,28 @@
 		};
 	});
 
-	// The cover (or title) can arrive or be corrected after the song ID changed.
+	// Metadata that lands mid-fade waits for the fade to finish instead of popping in
+	// half way through it. With nothing on screen yet there is nothing to pop, so it
+	// can show right away.
 	$effect(() => {
 		const next = latest();
 		untrack(() => {
-			if (transition !== 'out') shown = next;
+			if (transition === 'idle' || !shown.title) commit(next);
+			else pending = next;
 		});
 	});
+	$effect(() => {
+		if (transition !== 'idle' || !pending) return;
+		const next = pending;
+		pending = null;
+		untrack(() => commit(next));
+	});
+
+	// pictures cross-fade instead of popping; less motion skips the fade (transitions run client-side only)
+	function coverFade(node: Element) {
+		if (matchMedia('(prefers-reduced-motion: reduce)').matches) return { duration: 0 };
+		return fade(node, { duration: 260 });
+	}
 
 	// scrolls the text back and forth, only when it doesn't fit on its one line
 	function marquee(node: HTMLElement) {
@@ -115,17 +170,19 @@
 	{#if shown.title}
 		<div class="card">
 			<div class="album-cover">
-				{#if shown.cover && shown.cover !== failed}
-					<!-- a new element per cover, so the old picture never lingers while the next loads -->
-					{#key shown.cover}
-					<img
-						src={shown.cover}
-						alt=""
-						onerror={() => {
-							failed = shown.cover;
-							server.log('cover failed to load');
-						}}
-					/>
+				{#if displayCover && displayCover !== failed}
+					<!-- the next picture is already loaded when it gets here, so the two can cross-fade -->
+					{#key displayCover}
+						<img
+							src={displayCover}
+							alt=""
+							in:coverFade
+							out:coverFade
+							onerror={() => {
+								failed = displayCover;
+								server.log('cover failed to load');
+							}}
+						/>
 					{/key}
 				{:else}
 					<span aria-hidden="true">♪</span>
@@ -217,6 +274,7 @@
 		justify-content: flex-start;
 	}
 	.album-cover {
+		position: relative;
 		flex: none;
 		display: grid;
 		place-items: center;
@@ -228,6 +286,8 @@
 		background: var(--text-bg);
 	}
 	img {
+		position: absolute;
+		inset: 0;
 		width: 100%;
 		height: 100%;
 		object-fit: cover;

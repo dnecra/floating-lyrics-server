@@ -137,8 +137,10 @@
 
 	// Playback-driven visibility: the server reports paused, stopped and lost
 	// media sessions alike as isPaused, so the whole body fades out with
-	// playback and comes back when it resumes. Gated on the socket being open,
-	// so an unreachable server leaves the page visible instead of hiding it.
+	// playback and comes back when it resumes. Hiding waits a beat: a track
+	// change can report a pause in between two songs, and fading the window
+	// out and back in for that reads as a blink. Gated on the socket being
+	// open, so an unreachable server leaves the page visible instead of hiding it.
 	// The console/tray toggle still works in between; this only runs when the
 	// playback state itself changes.
 	//
@@ -149,7 +151,14 @@
 	$effect(() => {
 		const body = document.body;
 		if (server.status === 'open' && server.playbackKnown) {
-			body.classList.toggle('lyrics-window-hidden', server.paused);
+			if (!server.paused) {
+				body.classList.remove('lyrics-window-hidden');
+				return;
+			}
+			// A track change can report a pause for a moment: only hide the window
+			// once the pause has stuck, so the hand-over does not fade it out and in.
+			const timer = setTimeout(() => body.classList.add('lyrics-window-hidden'), 700);
+			return () => clearTimeout(timer);
 		} else if (server.status === 'closed') {
 			body.classList.remove('lyrics-window-hidden');
 		}
