@@ -24,6 +24,10 @@
 		lyricMode?: LyricMode;
 		/** Changes the font size by this many steps; positive is bigger. */
 		onFontStep?: (steps: number) => void;
+		/** Cycles to the next alternative lyrics version. */
+		onCandidate?: () => void;
+		/** Compact candidate counter, e.g. "2/5", when the server has reported one. */
+		candidate?: string;
 	};
 
 	let {
@@ -41,7 +45,9 @@
 		karaoke = $bindable(true),
 		lyricAnimation = $bindable<LyricAnimation>('bounce'),
 		lyricMode = $bindable<LyricMode>('scroll'),
-		onFontStep = () => {}
+		onFontStep = () => {},
+		onCandidate,
+		candidate = ''
 	}: Props = $props();
 
 	// Width is a percentage of the stage. The font size limits follow it (see lyric-limits.ts)
@@ -356,6 +362,20 @@
 					{#if hasSubs && romanizationMode === 'off'}<path d="M2 14.5 14.5 2" />{/if}
 				</svg>
 				<span class="label">Translation · {hasSubs ? romanizationMode : 'unavailable'}</span>
+			</button>
+
+			<button
+				class="ctl-item"
+				type="button"
+				disabled={!onCandidate}
+				onclick={() => onCandidate?.()}
+				aria-label={`Alternative lyrics${candidate ? `: ${candidate}` : ''}`}
+			>
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+					<path d="M2 5.5h9.5M9 3l2.5 2.5L9 8" />
+					<path d="M14 10.5H4.5M7 8l-2.5 2.5L7 13" />
+				</svg>
+				<span class="label">Candidate {candidate || '· next'}</span>
 			</button>
 
 			<button

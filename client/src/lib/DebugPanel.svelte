@@ -37,6 +37,21 @@
 	const clock = (s: number) =>
 		`${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, '0')}`;
 	const line = $derived(`${server.active + 1}/${server.lines.length}`);
+	const info = $derived(server.fetchInfo);
+	// One compact word for where the lyrics came from: cache, network, push or a fetch in flight.
+	const source = $derived.by(() => {
+		const i = server.fetchInfo;
+		if (i.state === 'pending') return 'fetching';
+		if (i.state === 'failed') return 'failed';
+		const kind = i.state === 'pushed' ? 'push' : i.cached === true ? 'cache' : i.cached === false ? 'net' : '';
+		const label = [kind, i.provider].filter(Boolean).join(' ');
+		return label && i.cached === false && i.ms != null ? `${label} ${i.ms}ms` : label;
+	});
+	const candidate = $derived(
+		info.totalCandidates != null
+			? `${Math.min((info.candidateOffset ?? 0) + 1, info.totalCandidates)}/${info.totalCandidates} · cycle ${info.cycle}`
+			: ''
+	);
 
 	// read from the page itself, refreshed with the 500 ms clock
 	const fontSize = $derived.by(() => {
@@ -124,6 +139,13 @@
 			['Lyrics', [
 				['state', server.lyricsState],
 				['request', d.fetch],
+				['fetch state', info.state],
+				['source', source || '-'],
+				['cached', info.cached == null ? '-' : String(info.cached)],
+				['retry', `${info.retry}/${info.retryMax}`],
+				['candidate', info.totalCandidates == null ? '-' : `${(info.candidateOffset ?? 0) + 1}/${info.totalCandidates}`],
+				['cycle', info.cycle],
+				['matched', info.matchedCandidate || '-'],
 				['line', line],
 				['line start', current ? clock(current.t / 1000) : '-'],
 				['next line in', next ? ms(next.t - server.elapsed * 1000) : '-']
@@ -154,7 +176,7 @@
 	{#if pillVisible}
 		<button class="pill" type="button" onclick={toggle} aria-expanded={open} title="Debug info (D)">
 			<span class="dot" aria-hidden="true"></span>
-			{server.status} · lyrics {server.lyricsState} · line {line} · width {Math.round(settings.width)}% ({lyricWidth}) · font {fontSize}
+			{server.status} · lyrics {server.lyricsState}{source ? ` (${source})` : ''}{candidate ? ` · cand ${candidate}` : ''}{info.retry ? ` · retry ${info.retry}/${info.retryMax}` : ''} · line {line} · width {Math.round(settings.width)}% ({lyricWidth}) · font {fontSize}
 		</button>
 	{/if}
 	{#if open}
@@ -191,6 +213,7 @@
 	}
 	.pill {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 8px;
 		padding: 4px 10px;

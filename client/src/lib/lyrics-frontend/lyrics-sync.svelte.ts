@@ -4,6 +4,52 @@ import type { Line, SongData } from './types';
 
 export type LyricsState = 'idle' | 'loading' | 'ready' | 'missing';
 
+/** Where the current lyrics came from and how the request is doing. */
+export type LyricsFetchInfo = {
+	state: 'idle' | 'pending' | 'done' | 'failed' | 'pushed';
+	/** Provider that served the lyrics (lrc.red, lrclib, ...). */
+	provider: string;
+	/** true: served from the lyrics cache, false: fetched from a provider, null: unknown. */
+	cached: boolean | null;
+	http: string;
+	ms: number | null;
+	/** Retry round after a network/server failure. */
+	retry: number;
+	retryMax: number;
+	candidateOffset: number | null;
+	totalCandidates: number | null;
+	matchedCandidate: string;
+	/** How many alternative lyric versions have been applied for this song. */
+	cycle: number;
+	/** Bumped on every change so the UI can react to (and flash) updates. */
+	revision: number;
+};
+
+/** `lyrics_updated` push payload; candidate selections add the counts. */
+export type LyricsPush = {
+	videoId?: string;
+	lyrics?: unknown;
+	provider?: string;
+	matchedCandidate?: string | null;
+	candidateOffset?: number;
+	totalCandidates?: number;
+};
+
+const EMPTY_FETCH_INFO: LyricsFetchInfo = {
+	state: 'idle',
+	provider: '',
+	cached: null,
+	http: '',
+	ms: null,
+	retry: 0,
+	retryMax: LYRICS_RETRY_DELAYS_MS.length,
+	candidateOffset: null,
+	totalCandidates: null,
+	matchedCandidate: '',
+	cycle: 0,
+	revision: 0
+};
+
 export type LyricsSyncOptions = {
 	/** Origin of the lyrics API. Defaults to the current page origin. */
 	baseUrl?: () => URL;
@@ -37,6 +83,8 @@ export class LyricsSync {
 	lines = $state.raw<Line[]>([]);
 	active = $state(-1);
 	state = $state<LyricsState>('idle');
+	/** Last fetch/candidate details, for the debug panel and the song-info loader. */
+	fetchInfo = $state<LyricsFetchInfo>({ ...EMPTY_FETCH_INFO });
 
 	#options: LyricsSyncOptions;
 	#clock: ReturnType<typeof setTimeout> | undefined;
@@ -44,6 +92,8 @@ export class LyricsSync {
 	#baseAt = 0;
 	#fetchKey = '';
 	#fetchId = 0;
+	/** Invalidates an in-flight candidate switch when the song changes. */
+	#candidateId = 0;
 	/** The last lyrics payload, kept so the lines can be rebuilt when the duration turns up late. */
 	#rawLyrics: unknown = null;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -82,7 +132,9 @@ export class LyricsSync {
 			this.state = 'loading';
 			this.#fetchKey = '';
 			this.#fetchId++; // invalidate any in-flight request for the previous song
+			this.#candidateId++;
 			this.#dropLyricsSource();
+			this.#setFetchInfo({ ...EMPTY_FETCH_INFO, revision: this.fetchInfo.revision + 1 });
 		}
 		const merged: SongData = { ...(changed ? {} : this.song), ...next, videoId };
 		this.song = merged;
@@ -115,11 +167,24 @@ export class LyricsSync {
 	}
 
 	/** `lyrics_updated` push from the server; ignored for another video. */
-	handleLyricsPush(data: { videoId?: string; lyrics?: unknown } | undefined): void {
-		if (data?.videoId && data.videoId === this.song?.videoId) {
-			this.#log('lyrics pushed by server');
-			this.setLyrics(data.lyrics);
-		}
+	handleLyricsPush(data: LyricsPush | undefined): void {
+		if (!data?.videoId || data.videoId !== this.song?.videoId) return;
+		this.#log('lyrics pushed by server');
+		const hasCandidate =
+			typeof data.candidateOffset === 'number' && typeof data.totalCandidates === 'number';
+		this.#setFetchInfo({
+			state: 'pushed',
+			provider: data.provider ?? this.fetchInfo.provider,
+			matchedCandidate: data.matchedCandidate ?? this.fetchInfo.matchedCandidate,
+			candidateOffset: hasCandidate ? data.candidateOffset! : this.fetchInfo.candidateOffset,
+			totalCandidates: hasCandidate ? data.totalCandidates! : this.fetchInfo.totalCandidates
+		});
+		this.setLyrics(data.lyrics);
+	}
+
+	/** Merges a change into the fetch info and bumps its revision. */
+	#setFetchInfo(patch: Partial<LyricsFetchInfo>): void {
+		this.fetchInfo = { ...this.fetchInfo, ...patch, revision: this.fetchInfo.revision + 1 };
 	}
 
 	// ------------------------------------------------------------------
@@ -158,29 +223,110 @@ export class LyricsSync {
 
 		const started = performance.now();
 		this.#options.onFetch?.('pending');
+		this.#setFetchInfo({ state: 'pending', http: '', ms: null, provider: this.fetchInfo.provider });
 		try {
 			const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
 			if (request !== this.#fetchId) return;
-			const status = `HTTP ${response.status}, ${Math.round(performance.now() - started)} ms`;
+			const elapsed = Math.round(performance.now() - started);
+			const status = `HTTP ${response.status}, ${elapsed} ms`;
 			this.#options.onFetch?.(status);
 			this.#log(`lyrics ${status}`);
+			this.#setFetchInfo({ http: `HTTP ${response.status}`, ms: elapsed });
 			if (!response.ok) {
+				this.#setFetchInfo({ state: 'failed' });
 				this.state = this.lines.length ? 'ready' : 'missing';
 				// a missing song (404) will not appear by asking again; a struggling server might
 				if (response.status >= 500 || response.status === 429) this.#retryLater(song, request);
 				return;
 			}
-			const payload = (await response.json()) as { success?: boolean; data?: unknown };
+			const payload = (await response.json()) as {
+				success?: boolean;
+				data?: unknown;
+				cached?: boolean;
+				provider?: string;
+			};
 			if (request !== this.#fetchId) return;
+			this.#setFetchInfo({
+				state: 'done',
+				cached: typeof payload?.cached === 'boolean' ? payload.cached : null,
+				provider: payload?.provider ?? this.fetchInfo.provider
+			});
 			if (payload?.success && payload.data) this.setLyrics(payload.data);
 			else this.state = this.lines.length ? 'ready' : 'missing';
 		} catch (error) {
 			if (request !== this.#fetchId) return;
 			this.#options.onFetch?.(`failed: ${error}`);
 			this.#log(`lyrics failed: ${error}`);
+			this.#setFetchInfo({ state: 'failed' });
 			this.#fetchKey = ''; // allow a later retry
 			this.state = this.lines.length ? 'ready' : 'missing';
 			this.#retryLater(song, request);
+		}
+	}
+
+	/** Cycles to the next alternative lyrics version (the candidate list wraps around). */
+	async nextCandidate(): Promise<void> {
+		const song = this.song;
+		const videoId = song?.videoId?.trim() ?? '';
+		const artist = song?.artist?.trim() ?? '';
+		const title = song?.title?.trim() ?? '';
+		if (!song || !videoId || !artist || !title) return;
+		const total = this.fetchInfo.totalCandidates;
+		const offset =
+			total != null && total > 0 ? ((this.fetchInfo.candidateOffset ?? -1) + 1) % total : 0;
+		const request = ++this.#candidateId;
+		const base =
+			this.#options.baseUrl?.() ??
+			new URL(typeof window === 'undefined' ? 'http://localhost' : window.location.origin);
+		const url = new URL('/api/v1/lyrics/candidate', base);
+		const params = new URLSearchParams({
+			videoId,
+			artist,
+			title,
+			album: song.album ?? '',
+			duration: String(song.songDuration ?? 0),
+			offset: String(offset)
+		});
+		const excluded = this.#options.excludedLanguages?.() ?? [];
+		if (excluded.length) params.set('translationExclude', excluded.join(','));
+		url.search = params.toString();
+
+		const started = performance.now();
+		this.#setFetchInfo({ state: 'pending', http: '', ms: null });
+		this.#options.onFetch?.(`candidate ${offset + 1} pending`);
+		try {
+			const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+			if (request !== this.#candidateId) return;
+			const elapsed = Math.round(performance.now() - started);
+			this.#options.onFetch?.(`candidate HTTP ${response.status}, ${elapsed} ms`);
+			this.#log(`candidate HTTP ${response.status}`);
+			const payload = (await response.json().catch(() => null)) as {
+				success?: boolean;
+				data?: unknown;
+				provider?: string;
+				candidateOffset?: number;
+				totalCandidates?: number;
+				matchedCandidate?: string | null;
+				error?: string;
+			} | null;
+			if (request !== this.#candidateId) return;
+			const ok = response.ok && payload?.success === true;
+			this.#setFetchInfo({
+				state: ok ? 'done' : 'failed',
+				http: `HTTP ${response.status}`,
+				ms: elapsed,
+				provider: payload?.provider ?? this.fetchInfo.provider,
+				matchedCandidate: payload?.matchedCandidate ?? this.fetchInfo.matchedCandidate,
+				candidateOffset: payload?.candidateOffset ?? this.fetchInfo.candidateOffset,
+				totalCandidates: payload?.totalCandidates ?? this.fetchInfo.totalCandidates,
+				cycle: this.fetchInfo.cycle + (ok ? 1 : 0)
+			});
+			if (ok && payload?.data) this.setLyrics(payload.data);
+		} catch (error) {
+			if (request !== this.#candidateId) return;
+			this.#options.onFetch?.(`candidate failed: ${error}`);
+			this.#log(`candidate failed: ${error}`);
+			this.#setFetchInfo({ state: 'failed' });
 		}
 	}
 
@@ -189,6 +335,7 @@ export class LyricsSync {
 		const delay = LYRICS_RETRY_DELAYS_MS[this.#retryCount];
 		if (delay === undefined || this.lines.length) return;
 		this.#retryCount++;
+		this.#setFetchInfo({ retry: this.#retryCount });
 		this.#log(`lyrics retry ${this.#retryCount}/${LYRICS_RETRY_DELAYS_MS.length} in ${delay / 1000} s`);
 		clearTimeout(this.#retryTimer);
 		this.#retryTimer = setTimeout(() => {

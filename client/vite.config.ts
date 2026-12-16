@@ -2,7 +2,12 @@ import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 
+// vite.config runs in Node, but the client tsconfig doesn't include Node types.
+declare const process: { env: Record<string, string | undefined> };
+
 export default defineConfig({
+	// Dev port contract: the Rust server runs on 1313 here (see LYRICS_SERVER_PORT below)
+	// because 1312 is usually taken by an installed Floating Lyrics server.
 	plugins: [
 		sveltekit({
 			compilerOptions: {

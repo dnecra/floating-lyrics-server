@@ -1,4 +1,5 @@
 import { LyricsSync } from '#lyrics/lyrics-sync.svelte';
+import type { LyricsPush } from '#lyrics/lyrics-sync.svelte';
 import { seedFromPixels } from '#lyrics/theme.svelte';
 
 type Status = 'connecting' | 'open' | 'closed';
@@ -85,6 +86,16 @@ class LyricsConnection {
 
 	get lyricsState() {
 		return this.#sync.state;
+	}
+
+	/** Where the current lyrics came from (cache/provider/candidate counts). */
+	get fetchInfo() {
+		return this.#sync.fetchInfo;
+	}
+
+	/** Cycles to the next alternative lyrics version. */
+	nextCandidate(): Promise<void> {
+		return this.#sync.nextCandidate();
 	}
 
 	log(text: string): void {
@@ -192,9 +203,7 @@ class LyricsConnection {
 				this.#sync.applyProgress(message.data);
 				break;
 			case 'lyrics_updated':
-				this.#sync.handleLyricsPush(
-					message.data as { videoId?: string; lyrics?: unknown } | undefined
-				);
+				this.#sync.handleLyricsPush(message.data as LyricsPush | undefined);
 				break;
 			default:
 				break;

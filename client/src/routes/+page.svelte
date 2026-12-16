@@ -226,6 +226,10 @@
 			{hasSubs}
 			{hasWords}
 			onFontStep={(steps) => settings.stepFont(steps)}
+			onCandidate={() => void server.nextCandidate()}
+			candidate={server.fetchInfo.totalCandidates != null
+				? `${Math.min((server.fetchInfo.candidateOffset ?? 0) + 1, server.fetchInfo.totalCandidates)}/${server.fetchInfo.totalCandidates}`
+				: ''}
 			bind:karaoke={settings.karaoke}
 			bind:lyricAnimation={settings.lyricAnimation}
 			bind:lyricMode={settings.lyricMode}
