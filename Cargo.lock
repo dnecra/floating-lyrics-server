@@ -1533,6 +1533,7 @@ dependencies = [
  "futures",
  "httpdate",
  "indexmap",
+ "lyrics-api",
  "lyrics-core",
  "lyrics-romanize",
  "lyrics-smtc",
@@ -1549,8 +1550,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyrics-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "indexmap",
+ "lyrics-core",
+ "parking_lot",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "lyrics-core"
-version = "2.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -1570,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "lyrics-romanize"
-version = "2.0.0"
+version = "0.1.0"
 dependencies = [
  "lindera",
  "lingua",

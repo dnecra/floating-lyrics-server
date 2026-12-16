@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { server } from './connection.svelte.ts';
-	import type { Place } from './types';
+	import type { Place } from '#lyrics/types';
 
 	/** `away`: the lyric controls are taking this spot, so step aside. */
 	let { place, away = false, songId, ready = $bindable(false) }: { place: Place; away?: boolean; songId: number; ready?: boolean } = $props();

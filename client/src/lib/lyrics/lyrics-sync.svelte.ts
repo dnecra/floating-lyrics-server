@@ -1,0 +1,303 @@
+import { lyricsToLines } from './lrc';
+import { SCROLL_LEAD_MS } from './timing';
+import type { Line, SongData } from './types';
+
+export type LyricsState = 'idle' | 'loading' | 'ready' | 'missing';
+
+export type LyricsSyncOptions = {
+	/** Origin of the lyrics API. Defaults to the current page origin. */
+	baseUrl?: () => URL;
+	/** Languages the app excludes from translation, sent on every fetch. */
+	excludedLanguages?: () => string[];
+	/** Called after a song update is applied; `changed` means a new video id. */
+	onSong?: (song: SongData, changed: boolean) => void;
+	/** Debug: HTTP status of the last lyrics fetch. */
+	onFetch?: (status: string) => void;
+	/** Debug: free-form log line. */
+	onLog?: (text: string) => void;
+	/** Debug: timing bookkeeping for the last playback sample. */
+	onSample?: (sampleAgeMs: number | null, driftMs: number | null) => void;
+};
+
+/**
+ * Playback clock and lyrics state, shared by the lyrics-server and yt-share
+ * clients. Playback position is interpolated locally from the last server
+ * sample, and the clock sleeps until something on screen can change.
+ *
+ * The owning app keeps its socket, queue, volume and activity handling and
+ * reacts through the `on*` options.
+ */
+export class LyricsSync {
+	song = $state<SongData | null>(null);
+	elapsed = $state(0);
+	duration = $state(0);
+	paused = $state(true);
+	lines = $state<Line[]>([]);
+	active = $state(-1);
+	state = $state<LyricsState>('idle');
+
+	#options: LyricsSyncOptions;
+	#clock: ReturnType<typeof setTimeout> | undefined;
+	#baseElapsed = 0;
+	#baseAt = 0;
+	#fetchKey = '';
+	#fetchId = 0;
+
+	constructor(options: LyricsSyncOptions = {}) {
+		this.#options = options;
+	}
+
+	get videoId(): string {
+		return (this.song?.videoId ?? '').trim();
+	}
+
+	// ------------------------------------------------------------------
+	// Server messages
+	// ------------------------------------------------------------------
+
+	/** `song_updated` / `playback_updated` payloads. */
+	applySong(data: unknown): void {
+		if (!data || typeof data !== 'object') return;
+		const next = data as SongData;
+		const videoId = typeof next.videoId === 'string' ? next.videoId.trim() : '';
+		if (!videoId) {
+			// Playback updates without a song only carry pause state.
+			if (this.song && typeof next.isPaused === 'boolean') this.setPaused(next.isPaused);
+			return;
+		}
+
+		const changed = this.song?.videoId !== videoId;
+		if (changed) {
+			this.#baseAt = 0; // no drift across songs
+			this.#options.onFetch?.('not requested');
+			this.#log(`song ${videoId}`);
+			this.lines = [];
+			this.active = -1;
+			this.state = 'loading';
+			this.#fetchKey = '';
+			this.#fetchId++; // invalidate any in-flight request for the previous song
+		}
+		const merged: SongData = { ...(changed ? {} : this.song), ...next, videoId };
+		this.song = merged;
+		this.duration = Number(merged.songDuration) || 0;
+		this.#options.onSong?.(merged, changed);
+		this.#anchor(
+			Number(merged.elapsedSeconds) || 0,
+			Number(merged.sampledAtMs) || 0,
+			!!merged.isPaused
+		);
+		this.setPaused(!!merged.isPaused);
+		this.#syncActive(this.elapsed); // a seek while paused must still move the lyrics
+		if (changed) void this.fetchLyrics(merged);
+	}
+
+	/** `song_progress` payloads. */
+	applyProgress(data: unknown): void {
+		if (!data || typeof data !== 'object') return;
+		const progress = data as SongData;
+		if (progress.videoId && this.song && progress.videoId !== this.song.videoId) return;
+		if (Number(progress.songDuration) > 0) this.duration = Number(progress.songDuration);
+		const isPaused = typeof progress.isPaused === 'boolean' ? progress.isPaused : this.paused;
+		this.#anchor(
+			Number(progress.elapsedSeconds) || 0,
+			Number(progress.sampledAtMs) || 0,
+			isPaused
+		);
+		this.setPaused(isPaused);
+		this.#syncActive(this.elapsed); // a seek while paused must still move the lyrics
+	}
+
+	/** `lyrics_updated` push from the server; ignored for another video. */
+	handleLyricsPush(data: { videoId?: string; lyrics?: unknown } | undefined): void {
+		if (data?.videoId && data.videoId === this.song?.videoId) {
+			this.#log('lyrics pushed by server');
+			this.setLyrics(data.lyrics);
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// Lyrics
+	// ------------------------------------------------------------------
+
+	async fetchLyrics(song: SongData): Promise<void> {
+		const videoId = song.videoId?.trim() ?? '';
+		const artist = song.artist?.trim() ?? '';
+		const title = song.title?.trim() ?? '';
+		if (!videoId || !artist || !title) {
+			this.state = this.lines.length ? 'ready' : 'idle';
+			this.#options.onFetch?.('skipped: missing videoId, artist or title');
+			return;
+		}
+		const key = JSON.stringify([videoId, artist, title, song.album ?? '', song.songDuration ?? 0]);
+		if (key === this.#fetchKey) return;
+		this.#fetchKey = key;
+		const request = ++this.#fetchId;
+		this.state = 'loading';
+
+		const base =
+			this.#options.baseUrl?.() ??
+			new URL(typeof window === 'undefined' ? 'http://localhost' : window.location.origin);
+		const url = new URL('/api/v1/lyrics', base);
+		const params = new URLSearchParams({
+			videoId,
+			artist,
+			title,
+			album: song.album ?? '',
+			duration: String(song.songDuration ?? 0)
+		});
+		const excluded = this.#options.excludedLanguages?.() ?? [];
+		if (excluded.length) params.set('translationExclude', excluded.join(','));
+		url.search = params.toString();
+
+		const started = performance.now();
+		this.#options.onFetch?.('pending');
+		try {
+			const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+			if (request !== this.#fetchId) return;
+			const status = `HTTP ${response.status}, ${Math.round(performance.now() - started)} ms`;
+			this.#options.onFetch?.(status);
+			this.#log(`lyrics ${status}`);
+			if (!response.ok) {
+				this.state = this.lines.length ? 'ready' : 'missing';
+				return;
+			}
+			const payload = (await response.json()) as { success?: boolean; data?: unknown };
+			if (request !== this.#fetchId) return;
+			if (payload?.success && payload.data) this.setLyrics(payload.data);
+			else this.state = this.lines.length ? 'ready' : 'missing';
+		} catch (error) {
+			if (request !== this.#fetchId) return;
+			this.#options.onFetch?.(`failed: ${error}`);
+			this.#log(`lyrics failed: ${error}`);
+			this.#fetchKey = ''; // allow a later retry
+			this.state = this.lines.length ? 'ready' : 'missing';
+		}
+	}
+
+	setLyrics(data: unknown): void {
+		this.lines = lyricsToLines(data, this.duration);
+		this.state = this.lines.length ? 'ready' : 'missing';
+		this.#syncActive(this.elapsed);
+		if (!this.paused) this.#startClock(); // the next line's time may have changed
+	}
+
+	// ------------------------------------------------------------------
+	// Clock
+	// ------------------------------------------------------------------
+
+	/** Drops the current song and its lyrics (for example when the queue empties). */
+	reset(): void {
+		this.song = null;
+		this.lines = [];
+		this.active = -1;
+		this.state = 'idle';
+		this.#fetchKey = '';
+		this.#fetchId++;
+	}
+
+	/** Called when the socket closes: freeze the clock and show the paused state. */
+	onSocketClosed(): void {
+		this.#stopClock();
+		this.paused = true;
+	}
+
+	/** Timers are slowed down in hidden tabs: catch up when the page is visible again. */
+	wake(): void {
+		if (typeof document !== 'undefined' && !document.hidden && !this.paused) this.#startClock();
+	}
+
+	#anchor(elapsed: number, sampledAtMs: number, paused: boolean): void {
+		const age =
+			!paused && sampledAtMs > 0
+				? Math.max(0, Math.min(5, (Date.now() - sampledAtMs) / 1000))
+				: 0;
+		const next = Math.max(0, (Number.isFinite(elapsed) ? elapsed : 0) + age);
+		// positive drift: our clock was ahead of the server sample
+		const drift = this.#baseAt ? Math.round((this.#estimate(performance.now()) - next) * 1000) : null;
+		this.#options.onSample?.(sampledAtMs > 0 ? Math.round(Date.now() - sampledAtMs) : null, drift);
+		if (drift !== null && Math.abs(drift) > 1000) this.#log(`jump ${drift} ms (seek or drift)`);
+		this.#baseElapsed = next;
+		this.#baseAt = performance.now();
+		this.elapsed = this.#baseElapsed;
+	}
+
+	#estimate(now: number): number {
+		if (this.paused) return this.#baseElapsed;
+		const value = this.#baseElapsed + (now - this.#baseAt) / 1000;
+		return this.duration > 0 ? Math.min(value, this.duration) : value;
+	}
+
+	setPaused(paused: boolean): void {
+		if (this.paused === paused) {
+			if (!paused) this.#startClock();
+			return;
+		}
+		// read before the flag flips, so pausing keeps the current position
+		const position = this.#estimate(performance.now());
+		this.paused = paused;
+		if (paused) {
+			this.#baseElapsed = this.elapsed = position;
+			this.#stopClock();
+			this.#syncActive(position);
+		} else {
+			this.#baseElapsed = this.elapsed;
+			this.#baseAt = performance.now();
+			this.#startClock();
+		}
+	}
+
+	// No per-frame loop: sleep until something on screen can change, which is
+	// the next lyric line or the next second of the clock.
+	#tick = (): void => {
+		const value = this.#estimate(performance.now());
+		this.elapsed = value;
+		this.#syncActive(value);
+		const ms = value * 1000;
+		const nextLine = this.lines[this.active + 1]?.t ?? Infinity;
+		// Word-synced lines also need a tick at each line start and word boundary. The previous
+		// line counts too: it is still being sung while the next one scrolls in early.
+		let nextWord = Infinity;
+		for (const line of [this.lines[this.active - 1], this.lines[this.active]]) {
+			if (!line) continue;
+			for (const t of [line.t, ...(line.words?.map((word) => word.t) ?? [])]) {
+				if (t > ms && t < nextWord) nextWord = t;
+			}
+		}
+		const wait = Math.min(nextLine - SCROLL_LEAD_MS - ms, nextWord - ms, 1000 - (ms % 1000));
+		this.#clock = setTimeout(this.#tick, Math.max(10, wait) + 1);
+	};
+
+	#startClock(): void {
+		this.#stopClock();
+		this.#tick();
+	}
+
+	#stopClock(): void {
+		clearTimeout(this.#clock);
+		this.#clock = undefined;
+	}
+
+	#syncActive(seconds: number): void {
+		const ms = seconds * 1000 + SCROLL_LEAD_MS;
+		const lines = this.lines;
+		let low = 0;
+		let high = lines.length - 1;
+		let index = -1;
+		while (low <= high) {
+			const mid = (low + high) >> 1;
+			if (lines[mid].t <= ms) {
+				index = mid;
+				low = mid + 1;
+			} else {
+				high = mid - 1;
+			}
+		}
+		// a server sample can land slightly behind our own clock: don't flip back a line for that
+		if (index === this.active - 1 && lines[this.active] && lines[this.active].t - ms < 400) return;
+		if (index !== this.active) this.active = index;
+	}
+
+	#log(text: string): void {
+		this.#options.onLog?.(text);
+	}
+}

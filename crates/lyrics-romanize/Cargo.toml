@@ -1,13 +1,15 @@
 [package]
 name = "lyrics-romanize"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
 description = "Language detection and Japanese/Chinese/Korean romanization"
 
+# All engines are on by default: the two apps that consume this crate must not
+# be able to diverge in romanized output because one forgot a feature.
 [features]
-default = []
+default = ["ja", "zh", "detect"]
 # Japanese: lindera + IPADIC (dictionary embedded at build time)
 ja = ["dep:lindera", "lindera/analysis", "lindera/embed-ipadic"]
 # Chinese: lindera + CC-CEDICT hybrid plus the char-level pinyin crate
@@ -17,9 +19,9 @@ detect = ["dep:lingua"]
 
 [dependencies]
 lyrics-core = { path = "../lyrics-core" }
-serde.workspace = true
-serde_json.workspace = true
-regex.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
 lindera = { version = "7.4", optional = true, default-features = false }
 pinyin = { version = "0.11", optional = true }
 # Only the languages detect.rs asks for: the default feature set would embed
@@ -48,4 +50,4 @@ lingua = { version = "1.8", optional = true, default-features = false, features 
 ] }
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { version = "1", features = ["full"] }

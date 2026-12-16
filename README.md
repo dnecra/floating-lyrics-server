@@ -1,4 +1,4 @@
-# lyrics-server-rust
+# floating-lyrics-server
 
 Rust port of the Node `lyric-server` + C# SMTC helper + JS romanization stack.
 See `../plan.md` for the full design and the compatibility contract.
@@ -9,7 +9,8 @@ See `../plan.md` for the full design and the compatibility contract.
 Cargo.toml                 workspace
 crates/
   lyric-server/            bin: axum HTTP + WebSocket, song state, static files,
-                           image proxy, config, logger wiring
+                           config, logger wiring
+  lyrics-api/              lib: axum lyrics routes + image proxy
   lyrics-core/             lib: LRC/text/matching/providers/caches/pipeline
   lyrics-romanize/         lib: detection + ja/zh/ko romanization
   lyrics-smtc/             lib: media source (Windows / replay / mock / stub)
@@ -17,6 +18,9 @@ crates/
 scripts/package.ps1        release build + 7z packaging
 tools/parity/              Node oracle / conformance tooling (dev only)
 ```
+
+The lyric UI (Svelte components, settings/theme helpers and the lyrics-sync
+store) lives in `client/src/lib/lyrics/`.
 
 ## Build and test
 
@@ -26,15 +30,16 @@ cargo test --workspace
 ```
 
 The server enables Japanese, Chinese and Korean romanization and language
-detection by default: `lyrics-romanize` is built with the `ja`, `zh` and
-`detect` features in `crates/lyric-server/Cargo.toml`. Detection decides which
-lyric lines actually contain non-English text, so only those are translated.
-The features stay optional at the crate level so a standalone
-`lyrics-romanize` build can skip the heavy lindera/pinyin/lingua dependencies:
+detection by default: `lyrics-romanize` ships with the `ja`, `zh` and `detect`
+features as its defaults in `crates/lyrics-romanize/Cargo.toml`.
+Detection decides which lyric lines actually contain non-English text, so only
+those are translated. The features stay optional at the crate level so a
+standalone `lyrics-romanize` build can skip the heavy lindera/pinyin/lingua
+dependencies:
 
 ```powershell
-cargo test -p lyrics-romanize --features detect   # lingua language detection
-cargo test -p lyrics-romanize --features ja,zh    # Japanese/Chinese romanization tests
+cargo test -p lyrics-romanize --no-default-features --features detect   # lingua language detection
+cargo test -p lyrics-romanize --no-default-features --features ja,zh    # Japanese/Chinese romanization tests
 ```
 
 Korean romanization is in-tree and always available.

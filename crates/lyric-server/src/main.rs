@@ -2,7 +2,6 @@
 
 mod config;
 mod http;
-mod image_proxy;
 mod song_state;
 mod state;
 mod static_files;
@@ -14,7 +13,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use config::Config;
-use image_proxy::ImageProxy;
+use lyrics_api::ImageProxy;
 use song_state::{Clock, SongState, SystemClock};
 use state::AppState;
 use static_files::LyricsPage;

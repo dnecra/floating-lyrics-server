@@ -21,7 +21,8 @@
 		"vite": "^8.3.8"
 	},
 	"imports": {
-		"#lib/*": "./src/lib/*"
+		"#lib/*": "./src/lib/*",
+		"#lyrics/*": "./src/lib/lyrics/*"
 	},
 	"dependencies": {
 		"@fontsource-variable/inter-tight": "^5.3.1",

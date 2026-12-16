@@ -1,13 +1,8 @@
 <script lang="ts">
-	declare global {
-		interface Window {
-			setDebugPillVisible?: (visible?: boolean) => boolean;
-		}
-	}
 	import { onMount } from 'svelte';
 	import { server } from './connection.svelte.ts';
-	import { settings } from './settings.svelte.ts';
-	import { readStoredJson, writeStoredJson } from './storage';
+	import { settings } from '#lyrics/settings.svelte.ts';
+	import { readStoredJson, writeStoredJson } from '#lyrics/storage';
 
 	const KEY = 'lyricScrollerDebug';
 	const PILL_KEY = 'lyricScrollerDebugPillVisible';

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lyric-server",
+    "crates/lyrics-api",
     "crates/lyrics-core",
     "crates/lyrics-romanize",
     "crates/lyrics-smtc",

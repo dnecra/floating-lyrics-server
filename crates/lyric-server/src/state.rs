@@ -8,9 +8,9 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::config::Config;
-use crate::image_proxy::ImageProxy;
 use crate::song_state::{Clock, SongState};
 use crate::static_files::LyricsPage;
+use lyrics_api::{broadcast_from, ImageProxy, LyricsHost};
 use lyrics_core::pipeline::{Broadcast, Pipeline};
 
 pub struct AppState {
@@ -37,12 +37,6 @@ impl AppState {
         }
     }
 
-    /// Callback handed to the lyrics pipeline.
-    pub fn broadcast_callback(self: &Arc<Self>) -> Broadcast {
-        let state = Arc::clone(self);
-        Arc::new(move |message: Value| state.broadcast(&message))
-    }
-
     pub fn client_connected(&self) -> usize {
         self.connected_clients.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -51,5 +45,28 @@ impl AppState {
         self.connected_clients
             .fetch_sub(1, Ordering::SeqCst)
             .saturating_sub(1)
+    }
+}
+
+impl LyricsHost for AppState {
+    fn pipeline(&self) -> Arc<Pipeline> {
+        Arc::clone(&self.pipeline)
+    }
+
+    fn lyrics_broadcast(&self) -> Broadcast {
+        broadcast_from(&self.broadcast_tx)
+    }
+
+    fn translation_excluded(&self) -> Arc<RwLock<Vec<String>>> {
+        Arc::clone(&self.translation_excluded)
+    }
+
+    fn image_proxy(&self) -> Arc<ImageProxy> {
+        Arc::clone(&self.image_proxy)
+    }
+
+    /// Only this app has a song-state machine that can rule a video out.
+    fn music_eligible(&self, video_id: &str) -> Option<bool> {
+        self.song_state.lock().effective_music_eligibility(video_id)
     }
 }

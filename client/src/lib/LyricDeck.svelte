@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack, type ComponentProps } from 'svelte';
-	import Lyrics from './Lyrics.svelte';
+	import Lyrics from '#lyrics/Lyrics.svelte';
 
 	type Props = ComponentProps<typeof Lyrics> & {
 		/** False once this deck's song is no longer the one playing: it keeps what it last showed. */

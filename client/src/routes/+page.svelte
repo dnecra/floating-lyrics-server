@@ -5,13 +5,13 @@
 	import AmbientBg from '#lib/ambient-bg.svelte';
 	import DebugPanel from '#lib/DebugPanel.svelte';
 	import SongInfo from '#lib/SongInfo.svelte';
-	import LyricControl from '#lib/LyricControl.svelte';
+	import LyricControl from '#lyrics/LyricControl.svelte';
 	import LyricDeck from '#lib/LyricDeck.svelte';
 	import { server } from '#lib/connection.svelte.ts';
 	import { isTauriWebview } from '#lib/platform.ts';
-	import { FONT_WEIGHTS, settings } from '#lib/settings.svelte.ts';
-	import { themeColors } from '#lib/theme.svelte.ts';
-	import { attachWheelResize } from '#lib/wheel.ts';
+	import { FONT_WEIGHTS, settings } from '#lyrics/settings.svelte.ts';
+	import { themeColors } from '#lyrics/theme.svelte.ts';
+	import { attachWheelResize } from '#lyrics/wheel.ts';
 
 	// The overlay inside the Tauri wrapper is transparent over the desktop: the
 	// ambient background is browser-only decoration there. Set after mount so

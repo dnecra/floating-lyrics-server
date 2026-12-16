@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use lyrics_core::js;
 
 fn env_string(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
@@ -46,58 +45,9 @@ fn env_number_or(name: &str, fallback: f64) -> f64 {
     }
 }
 
-fn env_parse_int_or(name: &str, fallback: i64) -> i64 {
-    match std::env::var(name) {
-        Ok(raw) => js::js_parse_int(&raw, 10).unwrap_or(fallback),
-        Err(_) => fallback,
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ImageProxyConfig {
-    pub cache_ttl_ms: i64,
-    pub max_size_bytes: usize,
-    pub cache_max_entries: usize,
-    pub cache_max_memory_bytes: usize,
-    pub cleanup_interval_ms: u64,
-    pub block_private_ranges: bool,
-}
-
-impl Default for ImageProxyConfig {
-    fn default() -> Self {
-        Self {
-            cache_ttl_ms: 10 * 60 * 1000,
-            max_size_bytes: 1024 * 1024,
-            cache_max_entries: 20,
-            cache_max_memory_bytes: 12 * 1024 * 1024,
-            cleanup_interval_ms: 5 * 60 * 1000,
-            block_private_ranges: false,
-        }
-    }
-}
-
-impl ImageProxyConfig {
-    pub fn from_env() -> Self {
-        let mut config = Self::default();
-        config.cache_ttl_ms = env_parse_int_or("IMAGE_CACHE_TTL_MS", config.cache_ttl_ms);
-        config.max_size_bytes =
-            env_parse_int_or("IMAGE_MAX_SIZE_BYTES", config.max_size_bytes as i64).max(0) as usize;
-        config.cache_max_entries =
-            env_parse_int_or("IMAGE_CACHE_MAX_ENTRIES", config.cache_max_entries as i64).max(0) as usize;
-        config.cache_max_memory_bytes =
-            env_parse_int_or("IMAGE_CACHE_MAX_MEMORY_BYTES", config.cache_max_memory_bytes as i64)
-                .max(0) as usize;
-        config.cleanup_interval_ms = env_parse_int_or(
-            "IMAGE_CACHE_CLEANUP_INTERVAL_MS",
-            config.cleanup_interval_ms as i64,
-        )
-        .max(0) as u64;
-        config.block_private_ranges = std::env::var("IMAGE_PROXY_BLOCK_PRIVATE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        config
-    }
-}
+// Image proxy configuration is shared with yt-share-server (the implementation
+// lives in crates/lyrics-api), so both apps accept the same env names.
+pub use lyrics_api::ImageProxyConfig;
 
 #[derive(Debug, Clone)]
 pub struct Config {

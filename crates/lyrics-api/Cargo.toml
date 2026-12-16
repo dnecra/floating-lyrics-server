@@ -1,0 +1,20 @@
+[package]
+name = "lyrics-api"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+description = "Shared axum HTTP surface for lyrics: fetch, candidates, exclusions, image proxy"
+
+# Self-contained on purpose: this crate is a path dependency of two separate
+# app workspaces, so it must not inherit from a parent workspace.
+[dependencies]
+lyrics-core = { path = "../lyrics-core" }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+indexmap = { version = "2", features = ["serde"] }
+parking_lot = "0.12"
+serde_json = { version = "1", features = ["preserve_order"] }
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "stream"] }
