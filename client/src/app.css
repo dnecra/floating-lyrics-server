@@ -250,26 +250,34 @@ body.lyrics-window-hidden {
 /* countdown: three small dots cross-fade over the note. They are positioned on top of it, so they never
    add a row, and they are not words, so they get no text background. */
 .interlude { display: inline-flex; position: relative; }
-.line .interlude .word.note { transition: opacity 0.4s ease, transform 0.4s ease; }
-.line .interlude.counting .word.note { opacity: 0; transform: scale(0.6); }
+.line .interlude .word.note { transition: opacity 0.4s ease 0.14s, transform 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.14s; }
+.line .interlude.counting .word.note { opacity: 0; transform: scale(0.7); transition-delay: 0s, 0s; }
 .dots {
 	position: absolute; top: 50%; left: 50%; translate: -50% -50%; width: max-content;
 	display: flex; gap: 0.14em;
-	opacity: 0; transform: scale(0.6);
-	transition: opacity 0.4s ease, transform 0.4s ease;
+	opacity: 0; transform: translateY(0.12em) scale(0.9); filter: blur(0.06em);
+	transition: opacity 0.5s ease, transform 0.6s cubic-bezier(0.22, 1, 0.36, 1), filter 0.5s ease;
 }
 .window[data-pos='left'] .dots { left: var(--text-bg-inset); translate: 0 -50%; }
 .window[data-pos='right'] .dots { left: auto; right: var(--text-bg-inset); translate: 0 -50%; }
-.interlude.counting .dots { opacity: 1; transform: none; }
-/* each dot fills over its own second */
-.dots i { width: 0.15em; height: 0.15em; border-radius: 50%; background: currentColor; opacity: 0.25; transition: opacity 1s linear; }
-.dots i.lit { opacity: 1; }
+.interlude.counting .dots { opacity: 1; transform: none; filter: blur(0); }
+/* each dot fills over its own second: --q (0..1) is written every frame by CountdownDots.svelte,
+   so the row moves smoothly between the clock's once-a-second ticks */
+.dots i {
+	--q: 0;
+	width: 0.16em; height: 0.16em; border-radius: 50%; background: currentColor;
+	opacity: calc(0.22 + 0.78 * var(--q));
+	transform: translateY(calc(-0.04em * var(--q))) scale(calc(0.8 + 0.2 * var(--q)));
+	box-shadow: 0 0 calc(0.12em * var(--q)) currentColor;
+}
+.interlude.counting .dots i { will-change: opacity, transform; }
 /* the countdown is over: the blank line fades out instead of staying as a line above */
-.line.spent > * { opacity: 0; }
+.line.spent > * { opacity: 0; transition-duration: 0.6s; transition-timing-function: ease-out; }
 /* a seek shows the lines it passes, but not the held one */
 .lyric-region.travelling .line.held[data-look='far'] { opacity: 0; }
 @media (prefers-reduced-motion: reduce) {
 	.line .interlude .word.note, .interlude .dots { transform: none; }
+	.dots i { transform: none; }
 }
 
 /* text background: off, or the color theme's (set on .window by the page) */

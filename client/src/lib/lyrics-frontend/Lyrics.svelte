@@ -5,6 +5,7 @@
 	import { isNote, words } from './words';
 	import { ahead, countdownDots, COUNTDOWN_MIN_BLANK_MS, BROWSE_REST_MS, REPLAY_MS } from './timing';
 	import { waveReach, waveScale } from './wave-plan';
+	import CountdownDots from './CountdownDots.svelte';
 
 	type Props = {
 		lines: Line[];
@@ -761,13 +762,13 @@
 							<p class="text">
 								{#if rest}
 									{@const counts = lyricMode === 'scroll' && !!lines[i + 1] && lines[i + 1].t - line.t > COUNTDOWN_MIN_BLANK_MS}
-									<!-- the active blank shows the countdown; once the next line takes over it turns back into the note
-									     and stays for one more line change, so the new active line is not left at the top -->
+									<!-- the active blank shows the countdown; once the next line takes over it fades back
+									     to the note and stays for one more line change, so the new active line is not left at the top -->
 									{@const dots = counts && i === current ? countdownDots(lines[i + 1].t, elapsedMs) : 0}
 									<span class="interlude" class:counting={dots > 0}>
 										<span class="word note" data-delay={delay(0, 1)} role="img" aria-label="Instrumental">♪</span>
 										{#if counts}
-											<span class="dots" aria-hidden="true">{#each [1, 2, 3] as n (n)}<i class:lit={n <= dots}></i>{/each}</span>
+											<CountdownDots nextMs={lines[i + 1]?.t ?? 0} positionMs={elapsedMs} {playing} active={i === current} />
 										{/if}
 									</span>
 								{:else if karaoke && line.words?.length}
