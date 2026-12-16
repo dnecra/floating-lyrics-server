@@ -70,7 +70,7 @@ class ScrollerSettings {
 	fontFamily = $state<LyricFont>('inter-tight');
 	backgroundPreset = $state<BackgroundPreset>('solid');
 	colorTheme = $state<ColorTheme>('dynamic');
-	position = $state<Place>('middle');
+	position = $state<Place>('left');
 	/** Lyric container width, % of the stage. */
 	#width = $state(WIDTH_DEFAULT);
 	get width(): number {

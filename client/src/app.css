@@ -208,9 +208,10 @@ body.lyrics-window-hidden {
 	display: inline-block; position: relative; isolation: isolate; white-space: nowrap;
 	padding: 0 var(--text-bg-inset);
 }
-/* word-synced lines: words dim until their timestamp is reached */
+/* word-synced lines: words dim until their timestamp is reached; the fade is kept
+   short and front-loaded so a word lights the moment it is sung */
 .word {
-	transition: opacity 1400ms ease;
+	transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .word.unsung {
 	opacity: 0.3;
