@@ -92,12 +92,21 @@
 	// down to the buttons counts too, so the pointer can travel there without losing them.
 	const REACH = 24; // px of slack around the region
 	function overRegion(e: PointerEvent): boolean {
-		if (e.target instanceof Element && e.target.closest('.ctl-item, .edge, .font-rail, .lyric-region')) return true;
+		if (e.target instanceof Element && e.target.closest('.ctl-item, .edge, .font-rail')) return true;
 		const region = [...document.querySelectorAll<HTMLElement>('.lyric-region')].at(-1);
 		const box = region?.getBoundingClientRect();
 		let area: { left: number; right: number; top: number; bottom: number };
 		if (box && region?.childElementCount) {
-			area = { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
+			// The region holds every line of the song, so its own box spans the whole column.
+			// The mover publishes where the lines actually rest, in stage coordinates:
+			// hover there, not over the empty container around it.
+			const stage = region.closest<HTMLElement>('.lyric-container')?.getBoundingClientRect();
+			const top = Number(region.dataset.top);
+			const bottom = Number(region.dataset.bottom);
+			area =
+				stage && region.dataset.top != null && region.dataset.bottom != null
+					? { left: box.left, right: box.right, top: stage.top + top, bottom: stage.top + bottom }
+					: { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
 		} else {
 			// no lyrics to hover: the width guide's area stands in, so the controls stay reachable
 			const guide = document.querySelector('.width-guide');

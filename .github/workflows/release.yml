@@ -37,8 +37,8 @@ jobs:
       uses: Swatinem/rust-cache@v2
 
     # The server itself is pure Rust, but build.rs compiles the Svelte web
-    # client with npm and embeds it into the exe, so the release build still
-    # needs Node.js. Set SKIP_CLIENT_BUILD=1 to release a server-only exe.
+    # client with npm and embeds it into the exe on every build, so the release
+    # build needs Node.js.
     - name: Setup Node.js
       uses: actions/setup-node@v7
       with:

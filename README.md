@@ -48,8 +48,9 @@ Korean romanization is in-tree and always available.
 cargo run -p lyric-server
 ```
 
-The `lyric-server` build script compiles the Svelte client with npm and embeds
-it in the binary; set `SKIP_CLIENT_BUILD=1` for a server-only build.
+The `lyric-server` build script compiles the Svelte client with npm on every
+build (the client is always rebuilt, never skipped) and embeds it in the binary,
+so Node.js is required to build the server.
 
 Environment variables keep the Node names and defaults: `PORT`, `HOST`,
 `PUBLIC_DIR`, `LYRICS_DIR`, `IMAGE_*`,

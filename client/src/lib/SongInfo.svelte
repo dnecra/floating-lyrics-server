@@ -60,38 +60,54 @@
 		});
 	});
 
-	// Transient notice: only for finding another lyric candidate, never for plain loading.
+	// Transient notice: shown while the lyrics are on their way (a new song, or the next
+	// candidate), then gone again on its own. A short delay keeps an instant answer from
+	// flashing it, and a minimum on screen keeps a near-instant one from blinking.
+	let loaderTitle = $state('Loading lyrics');
 	let loaderSub = $state('');
 	let loaderOn = $state(false);
-	let loaderTimer: ReturnType<typeof setTimeout> | undefined;
-	let pendingSince = 0;
-	function showNotice(subtitle: string) {
-		loaderSub = subtitle;
-		loaderOn = true;
-		clearTimeout(loaderTimer);
-	}
-	function hideNoticeSoon(delay = 700) {
-		clearTimeout(loaderTimer);
-		loaderTimer = setTimeout(() => (loaderOn = false), delay);
-	}
-	onDestroy(() => clearTimeout(loaderTimer));
+	let showTimer: ReturnType<typeof setTimeout> | undefined;
+	let hideTimer: ReturnType<typeof setTimeout> | undefined;
+	let waitingSince = 0;
+	let shownAt = 0;
+	let noticeTitle = 'Loading lyrics';
+	let noticeSub = '';
+	const SHOW_AFTER = 180; // ms of waiting before the loader appears
+	const MIN_SHOWN = 450; // ms it stays once it has appeared
+	onDestroy(() => {
+		clearTimeout(showTimer);
+		clearTimeout(hideTimer);
+	});
 	$effect(() => {
 		const info = server.fetchInfo;
-		if (info.candidatePending) {
-			if (pendingSince) return;
-			pendingSince = performance.now();
-			const target =
-				info.totalCandidates != null
-					? (((info.candidateOffset ?? -1) + 1) % info.totalCandidates) + 1
-					: null;
-			showNotice(target != null ? `${target}/${info.totalCandidates}` : '');
-			hideNoticeSoon(3000); // never linger if the request hangs
-		} else if (pendingSince) {
-			// keep it up for a moment even when the answer was instant
-			const left = Math.max(0, 700 - (performance.now() - pendingSince));
-			pendingSince = 0;
-			hideNoticeSoon(left);
+		const candidate = info.candidatePending;
+		const waiting = candidate || server.lyricsState === 'loading';
+		noticeTitle = candidate ? 'Changing lyrics' : 'Loading lyrics';
+		noticeSub =
+			candidate && info.totalCandidates != null
+				? `${(((info.candidateOffset ?? -1) + 1) % info.totalCandidates) + 1}/${info.totalCandidates}`
+				: '';
+		if (!waiting) {
+			if (!waitingSince) return;
+			waitingSince = 0;
+			clearTimeout(showTimer);
+			if (loaderOn) {
+				clearTimeout(hideTimer);
+				hideTimer = setTimeout(() => (loaderOn = false), Math.max(0, MIN_SHOWN - (performance.now() - shownAt)));
+			}
+			return;
 		}
+		if (waitingSince) return; // already waiting: the text is read when it shows
+		waitingSince = performance.now();
+		clearTimeout(hideTimer);
+		clearTimeout(showTimer);
+		showTimer = setTimeout(() => {
+			if (!waitingSince) return;
+			loaderTitle = noticeTitle;
+			loaderSub = noticeSub;
+			loaderOn = true;
+			shownAt = performance.now();
+		}, SHOW_AFTER);
 	});
 	$effect(() => {
 		songId; // Re-run only when the server identifies a different song.
@@ -200,7 +216,7 @@
 		<div class="loader-card">
 			<div class="loader-cover" aria-hidden="true"></div>
 			<div class="song-text">
-				<p class="title">Changing lyrics</p>
+				<p class="title">{loaderTitle}</p>
 				{#if loaderSub}
 					<p class="artist">{loaderSub}</p>
 				{/if}
@@ -220,15 +236,9 @@
 		width: 100%;
 		font-weight: 700;
 		line-height: 1.3;
-		/* Song changes fade out, swap metadata, then fade back in. */
+		/* Song changes fade the card, not the whole dock, so the lyrics loader can show through. */
 		opacity: 1;
 		transition: opacity 0.5s ease, transform 0.16s ease, visibility 0s;
-	}
-	.song-info[data-song-transition='out'] {
-		opacity: 0;
-	}
-	.song-info[data-song-transition='in'] {
-		opacity: 1;
 	}
 	.card {
 		grid-area: 1 / 1;
@@ -238,6 +248,16 @@
 		gap: clamp(16px, 0.833vw, 21px);
 		min-width: 0;
 		transition: opacity 0.22s ease-out, transform 0.22s ease-out;
+	}
+	.song-info[data-song-transition='out'] .card,
+	.song-info[data-song-transition='in'] .card {
+		transition-duration: 0.5s;
+	}
+	.song-info[data-song-transition='out'] .card {
+		opacity: 0;
+	}
+	.song-info[data-song-transition='in'] .card {
+		opacity: 1;
 	}
 	/* The loader takes the card's spot, so the card steps aside while it shows. */
 	.song-info[data-loading='true'] .card {
@@ -254,8 +274,8 @@
 	@media (prefers-reduced-motion: reduce) {
 		.song-info,
 		.song-info[data-away='true'],
-		.song-info[data-song-transition='out'],
-		.song-info[data-song-transition='in'] {
+		.song-info[data-song-transition='out'] .card,
+		.song-info[data-song-transition='in'] .card {
 			transition: none;
 		}
 	}

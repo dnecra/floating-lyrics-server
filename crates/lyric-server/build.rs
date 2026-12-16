@@ -3,20 +3,23 @@
 //! executable (rust-embed). The release exe is therefore a single file that
 //! serves the client at http://localhost:1312/lyrics/.
 //!
+//! The client is rebuilt on every cargo invocation: there is no way to skip it.
+//!
 //! Environment:
 //!   LYRIC_CLIENT_DIR     path to the Svelte project
 //!                        (default: <repo>/client)
-//!   SKIP_CLIENT_BUILD=1  don't run npm at all (server-only builds, CI)
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, io};
 
 fn main() {
+    // A path that never exists: Cargo treats it as always changed, so this build
+    // script (and with it the Svelte client build) runs on every cargo invocation.
+    println!("cargo:rerun-if-changed=.client-always-rebuild");
     println!("cargo:rerun-if-env-changed=LYRIC_CLIENT_DIR");
-    println!("cargo:rerun-if-env-changed=SKIP_CLIENT_BUILD");
 
-    // rust-embed needs this folder to exist even when the client isn't built.
+    // rust-embed needs this folder to exist before the crate is compiled.
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dest = out_dir.join("lyric-client");
     if dest.exists() {
@@ -25,19 +28,13 @@ fn main() {
     }
     fs::create_dir_all(&dest).unwrap();
 
-    if env::var("SKIP_CLIENT_BUILD").map(|v| v == "1").unwrap_or(false) {
-        println!("cargo:warning=SKIP_CLIENT_BUILD=1: not building the Svelte client");
-        return;
-    }
-
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let workspace_root = manifest_dir.join("..").join("..");
     let Some(client_dir) = find_client_dir(&workspace_root) else {
-        println!(
-            "cargo:warning=Svelte client not found (set LYRIC_CLIENT_DIR); \
-             the server will fall back to lyrics.html"
+        panic!(
+            "Svelte client not found: expected <repo>/client or LYRIC_CLIENT_DIR. \
+             The server always embeds a fresh client build."
         );
-        return;
     };
 
     for path in ["src", "static", "package.json", "package-lock.json", "vite.config.ts", "tsconfig.json"] {
