@@ -84,10 +84,12 @@ fn default_public_dir() -> PathBuf {
     }
     // Development fallback: the client's build output inside this repo
     // (works when run from the repo root or from crates/lyric-server).
+    // `public_dir` is the folder that contains `lyrics/`, because URLs are
+    // served as /lyrics/... relative to it (and writes lyrics.html next to it).
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    for rel in ["client/build/lyrics", "../../client/build/lyrics"] {
+    for rel in ["client/build", "../../client/build"] {
         let candidate = cwd.join(rel);
-        if candidate.is_dir() {
+        if candidate.join("lyrics").is_dir() {
             return candidate;
         }
     }

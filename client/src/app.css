@@ -264,8 +264,8 @@ body.lyrics-window-hidden {
 /* each dot fills over its own second */
 .dots i { width: 0.15em; height: 0.15em; border-radius: 50%; background: currentColor; opacity: 0.25; transition: opacity 1s linear; }
 .dots i.lit { opacity: 1; }
-/* the countdown is over: the dots turn back into the note, and the blank stays as the line above the
-   new active line (it leaves like any other line, once the active line moves on) */
+/* the countdown is over: the blank line fades out instead of staying as a line above */
+.line.spent > * { opacity: 0; }
 /* a seek shows the lines it passes, but not the held one */
 .lyric-region.travelling .line.held[data-look='far'] { opacity: 0; }
 @media (prefers-reduced-motion: reduce) {
