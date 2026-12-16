@@ -1,5 +1,5 @@
 [package]
-name = "lyrics-romanize"
+name = "lyrics-romanization"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"

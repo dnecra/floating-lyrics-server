@@ -1,7 +1,6 @@
 # floating-lyrics-server
 
 Rust port of the Node `lyric-server` + C# SMTC helper + JS romanization stack.
-See `../plan.md` for the full design and the compatibility contract.
 
 ## Workspace
 
@@ -12,15 +11,14 @@ crates/
                            config, logger wiring
   lyrics-api/              lib: axum lyrics routes + image proxy
   lyrics-core/             lib: LRC/text/matching/providers/caches/pipeline
-  lyrics-romanize/         lib: detection + ja/zh/ko romanization
+  lyrics-romanization/         lib: detection + ja/zh/ko romanization
   lyrics-smtc/             lib: media source (Windows / replay / mock / stub)
-                           + smtc-dump bin
-scripts/package.ps1        release build + 7z packaging
-tools/parity/              Node oracle / conformance tooling (dev only)
+client/                    SvelteKit lyric UI (served under /lyrics/)
+.github/workflows/release.yml  release build, smoke test and GitHub release
 ```
 
 The lyric UI (Svelte components, settings/theme helpers and the lyrics-sync
-store) lives in `client/src/lib/lyrics/`.
+store) lives in `client/src/lib/lyrics-frontend/`.
 
 ## Build and test
 
@@ -30,16 +28,16 @@ cargo test --workspace
 ```
 
 The server enables Japanese, Chinese and Korean romanization and language
-detection by default: `lyrics-romanize` ships with the `ja`, `zh` and `detect`
-features as its defaults in `crates/lyrics-romanize/Cargo.toml`.
+detection by default: `lyrics-romanization` ships with the `ja`, `zh` and `detect`
+features as its defaults in `crates/lyrics-romanization/Cargo.toml`.
 Detection decides which lyric lines actually contain non-English text, so only
 those are translated. The features stay optional at the crate level so a
-standalone `lyrics-romanize` build can skip the heavy lindera/pinyin/lingua
+standalone `lyrics-romanization` build can skip the heavy lindera/pinyin/lingua
 dependencies:
 
 ```powershell
-cargo test -p lyrics-romanize --no-default-features --features detect   # lingua language detection
-cargo test -p lyrics-romanize --no-default-features --features ja,zh    # Japanese/Chinese romanization tests
+cargo test -p lyrics-romanization --no-default-features --features detect   # lingua language detection
+cargo test -p lyrics-romanization --no-default-features --features ja,zh    # Japanese/Chinese romanization tests
 ```
 
 Korean romanization is in-tree and always available.
@@ -49,6 +47,9 @@ Korean romanization is in-tree and always available.
 ```powershell
 cargo run -p lyric-server
 ```
+
+The `lyric-server` build script compiles the Svelte client with npm and embeds
+it in the binary; set `SKIP_CLIENT_BUILD=1` for a server-only build.
 
 Environment variables keep the Node names and defaults: `PORT`, `HOST`,
 `PUBLIC_DIR`, `LYRICS_DIR`, `IMAGE_*`,
@@ -96,21 +97,16 @@ ignored (the helper process and JS module unloading no longer exist).
 Implemented and unit-tested: song-state machine, HTTP/WS server, static file
 serving (ETag/304/compression), image proxy cache, LRC/text/matching helpers,
 the lrc.red and LRCLIB clients (with end-to-end mock tests), translation batching,
-disk caches, and the lyrics pipeline. A Node-vs-Rust differential oracle
-(`tools/parity/oracle.js`, 3000 generated cases) passes for the pure matching,
-LRC, cache-normalisation and number-parsing functions.
+disk caches, and the lyrics pipeline.
 
 Implemented with exhaustive verification: Korean romanization (61k cases, 0
 mismatches against es-hangul).
 
 Implemented and smoke-tested live on this machine: the in-process Windows SMTC
-source (`cargo test -p lyrics-smtc -- --ignored`, `smtc-dump`).
+source (`cargo test -p lyrics-smtc -- --ignored`).
 
 Still open (all require a real machine / network):
-- Windows SMTC shadow run against the C# helper (plan T7), Spotify/Chrome/Edge/
+- Windows SMTC shadow run against the C# helper, Spotify/Chrome/Edge/
   foobar2000/dual-player scenarios.
-- Romanization parity reports (T6): Japanese/Chinese diff review.
-- Full T1-T5/T8 conformance and soak suites, and recording real upstream
-  responses (T4).
-- Package size decision (D5: default release exe measured at ~9 MB) and the
-  final `.7z` artifact.
+- Romanization parity reports: Japanese/Chinese diff review.
+- Full conformance and soak suites, and recording real upstream responses.

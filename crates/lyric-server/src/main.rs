@@ -57,7 +57,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     // Providers -------------------------------------------------------------
-    let romanizer: Arc<dyn Romanizer> = Arc::new(lyrics_romanize::engine());
+    let romanizer: Arc<dyn Romanizer> = Arc::new(lyrics_romanization::engine());
     let lrc_red = LrcRedClient::new(config.lrc_red_base_url.clone());
     let lrclib = LrclibClient::new(config.lrclib_base_url.clone());
     let translate = TranslateClient::new(config.translate_base_url.clone());
@@ -110,7 +110,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             (
                 "romanize",
-                lyrics_romanize::enabled_features().join(", "),
+                lyrics_romanization::enabled_features().join(", "),
             ),
             ("cache", "lazy, per-song loading".to_string()),
         ],

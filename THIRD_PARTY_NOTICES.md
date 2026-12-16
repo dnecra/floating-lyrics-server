@@ -9,7 +9,7 @@ are the ones that need special attention.
 | IPADIC (via lindera `ja` feature) | Japanese morphological dictionary | See IPADIC licence (NAIST) |
 | CC-CEDICT (via lindera `zh` feature) | Chinese segmentation | CC BY-SA 4.0 |
 | lingua | Language detection (`detect` feature) | Apache-2.0 |
-| es-hangul | Korean romanization rules ported to `lyrics_romanize::ko` | MIT |
+| es-hangul | Korean romanization rules ported to `lyrics_romanization::ko` | MIT |
 | kuroshiro / kuromoji | Behavioural reference for Japanese romanization | MIT / Apache-2.0 |
 | pinyin-pro | Behavioural reference for Chinese romanization | MIT |
 | tinyld | Behavioural reference for detection heuristics | MIT |

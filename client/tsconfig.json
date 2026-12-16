@@ -4,7 +4,7 @@
 		"strict": true,
 		"paths": {
 			"#lib/*": ["./src/lib/*"],
-			"#lyrics/*": ["./src/lib/lyrics/*"]
+			"#lyrics/*": ["./src/lib/lyrics-frontend/*"]
 		}
 	},
 	"include": ["src", "vite.config.ts"],

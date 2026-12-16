@@ -22,7 +22,7 @@
 	},
 	"imports": {
 		"#lib/*": "./src/lib/*",
-		"#lyrics/*": "./src/lib/lyrics/*"
+		"#lyrics/*": "./src/lib/lyrics-frontend/*"
 	},
 	"dependencies": {
 		"@fontsource-variable/inter-tight": "^5.3.1",

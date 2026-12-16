@@ -12,7 +12,7 @@ no-console = []
 
 [dependencies]
 lyrics-core = { path = "../lyrics-core" }
-lyrics-romanize = { path = "../lyrics-romanize" }
+lyrics-romanization = { path = "../lyrics-romanization" }
 lyrics-api = { path = "../lyrics-api" }
 lyrics-smtc = { path = "../lyrics-smtc" }
 serde.workspace = true
