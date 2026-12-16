@@ -1,5 +1,5 @@
 import { lyricsToLines } from './lrc';
-import { LYRICS_RETRY_DELAYS_MS, nextTickDelay, resolveActive } from './timing';
+import { LYRICS_RETRY_DELAYS_MS, nextTickDelay, POSITION_SETTLE_MS, resolveActive } from './timing';
 import type { Line, SongData } from './types';
 
 export type LyricsState = 'idle' | 'loading' | 'ready' | 'missing';
@@ -85,6 +85,13 @@ export class LyricsSync {
 	paused = $state(true);
 	lines = $state.raw<Line[]>([]);
 	active = $state(-1);
+	/**
+	 * False from a song change until the position can be trusted: the first progress sample for
+	 * the new song has arrived (or POSITION_SETTLE_MS passed, or playback is paused). The first
+	 * position after a change can be a stale replay; drawing the lyrics at it would put them on
+	 * the wrong line and then scroll across the whole song once the real position turns up.
+	 */
+	positionSettled = $state(false);
 	state = $state<LyricsState>('idle');
 	/** Last fetch/candidate details, for the debug panel and the song-info loader. */
 	fetchInfo = $state<LyricsFetchInfo>({ ...EMPTY_FETCH_INFO });
@@ -101,6 +108,7 @@ export class LyricsSync {
 	#rawLyrics: unknown = null;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#retryCount = 0;
+	#settleTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(options: LyricsSyncOptions = {}) {
 		this.#options = options;
@@ -138,6 +146,7 @@ export class LyricsSync {
 			this.#candidateId++;
 			this.#dropLyricsSource();
 			this.#setFetchInfo({ ...EMPTY_FETCH_INFO, revision: this.fetchInfo.revision + 1 });
+			this.#awaitPosition();
 		}
 		const merged: SongData = { ...(changed ? {} : this.song), ...next, videoId };
 		this.song = merged;
@@ -150,6 +159,8 @@ export class LyricsSync {
 		);
 		this.setPaused(!!merged.isPaused);
 		this.#syncActive(this.elapsed); // a seek while paused must still move the lyrics
+		// paused, no progress samples follow: what we were given is all there is
+		if (changed && merged.isPaused) this.#settlePosition();
 		if (changed) void this.fetchLyrics(merged);
 	}
 
@@ -167,6 +178,20 @@ export class LyricsSync {
 		);
 		this.setPaused(isPaused);
 		this.#syncActive(this.elapsed); // a seek while paused must still move the lyrics
+		this.#settlePosition(); // a progress sample is a fresh reading: from here the position is real
+	}
+
+	/** Starts waiting for a trustworthy position (see `positionSettled`). */
+	#awaitPosition(): void {
+		clearTimeout(this.#settleTimer);
+		this.positionSettled = false;
+		this.#settleTimer = setTimeout(() => this.#settlePosition(), POSITION_SETTLE_MS);
+	}
+
+	#settlePosition(): void {
+		clearTimeout(this.#settleTimer);
+		this.#settleTimer = undefined;
+		this.positionSettled = true;
 	}
 
 	/** `lyrics_updated` push from the server; ignored for another video. */
@@ -392,6 +417,7 @@ export class LyricsSync {
 		this.#fetchKey = '';
 		this.#fetchId++;
 		this.#dropLyricsSource();
+		this.#awaitPosition();
 	}
 
 	/** Called when the socket closes: freeze the clock and show the paused state. */

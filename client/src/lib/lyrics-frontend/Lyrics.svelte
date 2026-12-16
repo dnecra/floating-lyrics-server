@@ -24,8 +24,17 @@
 		lyricMode?: LyricMode;
 		/** Wait until the song metadata has completed its entrance before drawing lyrics. */
 		songInfoReady?: boolean;
+		/**
+		 * Wait until the playback position can be trusted before drawing. Right after a song change
+		 * the first position can be a stale replay; drawing at it and then correcting would scroll
+		 * across the whole song in front of the person.
+		 */
+		positionReady?: boolean;
 	};
-	let { lines, active, playing = false, showRoma, showTr, zoom, place, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce', lyricMode = 'scroll', songInfoReady = true }: Props = $props();
+	let { lines, active, playing = false, showRoma, showTr, zoom, place, width, elapsed = 0, cutoff = -1, karaoke = true, lyricAnimation = 'bounce', lyricMode = 'scroll', songInfoReady = true, positionReady = true }: Props = $props();
+
+	// Nothing is drawn, or even laid out, until the page says the first draw can be the real one.
+	const open = $derived(songInfoReady && positionReady);
 
 	const elapsedMs = $derived(elapsed * 1000);
 
@@ -356,6 +365,10 @@
 		let regionBottom = -Infinity;
 		const moved = S !== lastS;
 		const forward = index - lastIndex;
+		// Still arriving: the lines are mid-fade from their first draw. A big move now is a correction
+		// of where they belong (the clock was fixed up), not somebody seeking, so there is nothing
+		// to scroll through: put them where they belong and bring them in again from there.
+		const inEntrance = region.classList.contains('entering');
 		const mode = !entered
 			? 'enter'
 			: relaid
@@ -368,7 +381,9 @@
 							? 'release' // back to following after browsing
 							: forward >= 0 && forward <= STEP_MAX && Math.abs(S - lastS) < view * 0.9
 								? 'step'
-								: 'seek'
+								: inEntrance
+									? 'reenter'
+									: 'seek'
 		const still = calm() || fancyOff() || document.hidden || performance.now() < quietUntil;
 		const now = performance.now();
 		const jump = !still && (mode === 'browse' || mode === 'release' || mode === 'seek');
@@ -391,7 +406,8 @@
 
 		// on first show the lines arrive one after another, from the previous line down
 		const entering = (i: number) => ENTER_DELAY + ENTER_STAGGER * Math.min(Math.max(i - focus + 1, 0), 3);
-		if (mode === 'enter' && !still) {
+		const entrance = mode === 'enter' || mode === 'reenter';
+		if (entrance && !still) {
 			region.classList.add('entering');
 			// a held blank rises from below the stage's edge and is the only line showing: unclip it meanwhile
 			region.classList.toggle('solo', hold);
@@ -404,7 +420,8 @@
 			const el = els[i];
 			const row = rowOf(el);
 			const h = heights[i];
-			const near = Math.abs(i - focus) <= SPAN || Math.abs(i - lastIndex) <= SPAN;
+			// after a re-entrance the old position is gone: its lines are not worth a layer
+			const near = Math.abs(i - focus) <= SPAN || (mode !== 'reenter' && Math.abs(i - lastIndex) <= SPAN);
 			el.classList.toggle('near', near);
 
 			// position
@@ -417,7 +434,7 @@
 				const gap = gaps.get(i) ?? 0;
 				row.y.jump(S + gap);
 				if (Math.abs(gap) > 0.5) glide(row, S, SPRING.browse);
-			} else if (mode === 'enter') {
+			} else if (entrance) {
 				row.y.jump(S + ENTER);
 				glide(row, S, { duration: ENTER_TIME, ease: ENTER_EASE }, entering(i));
 			} else {
@@ -435,7 +452,7 @@
 				regionTop = Math.min(regionTop, rest);
 				regionBottom = Math.max(regionBottom, rest + h);
 			}
-			if (mode === 'enter') el.style.setProperty('--enter-delay', `${entering(i)}s`);
+			if (entrance) el.style.setProperty('--enter-delay', `${entering(i)}s`);
 			// the held line keeps its place in the layout; it is only not painted
 			const held = holding && browsing === null && i === index + 1;
 			// middle keeps the blank centred, so the block stays put at the countdown: scroll the new line in by itself
@@ -460,6 +477,12 @@
 		positioned = true;
 		// the first mask is placed without a transition; later ones glide with the lines
 		if (!settled) requestAnimationFrame(() => (settled = true));
+		// a re-entrance moves the lines at once, so the mask must not glide there behind them
+		if (mode === 'reenter') {
+			stage.style.transition = 'none';
+			// two frames: the style has to be recalculated once with the new mask before the glide is allowed back
+			requestAnimationFrame(() => requestAnimationFrame(() => stage.style.removeProperty('transition')));
+		}
 		lastIndex = index;
 		lastS = S;
 		lastView = view;
@@ -481,7 +504,7 @@
 		void holding;
 		const index = active;
 		const browsing = manual;
-		if (!ready || !songInfoReady) return;
+		if (!ready || !open) return;
 		untrack(() => run(index, browsing));
 	});
 
@@ -720,7 +743,7 @@
 	bind:this={stage}
 	class:settled
 	class:single={lyricMode === 'single'}
-	class:waiting={!songInfoReady || !positioned}
+	class:waiting={!open || !positioned}
 
 	style:width={`${width}%`}
 	onpointerdown={pointerdown}

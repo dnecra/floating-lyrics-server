@@ -8,6 +8,12 @@ import type { Line } from './types';
 /** How early the lyrics run: line change and scroll. */
 export const SCROLL_LEAD_MS = 1000;
 /**
+ * After a song change the first position we are given can be a stale replay (a cached
+ * `song_updated`, or no position at all) that the first `song_progress` corrects by many
+ * lines. The lyrics are not drawn until that sample has arrived, or this long has passed.
+ */
+export const POSITION_SETTLE_MS = 1500;
+/**
  * A server sample can land slightly behind our own clock. If the line we would step back
  * from starts within this window, stay on it instead of flipping back a line.
  */

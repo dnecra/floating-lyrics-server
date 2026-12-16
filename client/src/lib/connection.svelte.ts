@@ -77,6 +77,11 @@ class LyricsConnection {
 		return this.#sync.active;
 	}
 
+	/** False until the playback position of a newly changed song can be trusted (see LyricsSync). */
+	get positionSettled() {
+		return this.#sync.positionSettled;
+	}
+
 	get elapsed() {
 		return this.#sync.elapsed;
 	}

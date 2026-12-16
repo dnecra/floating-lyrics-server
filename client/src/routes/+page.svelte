@@ -217,6 +217,7 @@
 			<LyricDeck
 				live={id === server.songId}
 				songInfoReady={songInfoReady}
+				positionReady={server.positionSettled}
 				desktop={desktop.current}
 				{lines}
 				{active}
