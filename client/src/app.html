@@ -6,6 +6,8 @@
 		<meta name="theme-color" content="#000000" />
 		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
 		%sveltekit.head%
+		<!-- the body starts hidden until the page knows playback is running; without JS it never would -->
+		<noscript><style>body.lyrics-window-hidden { opacity: 1; visibility: visible; }</style></noscript>
 	</head>
 	<body class="lyrics-window-hidden">
 		<div style="display: contents">%sveltekit.body%</div>

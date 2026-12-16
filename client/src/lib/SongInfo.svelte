@@ -141,11 +141,7 @@
 	{/if}
 	<div class="lyrics-loader" data-visible={loaderOn} aria-hidden={!loaderOn}>
 		<div class="loader-card">
-			<div class="loader-cover" aria-hidden="true">
-				{#if shown.cover && shown.cover !== failed}
-					<img src={shown.cover} alt="" />
-				{/if}
-			</div>
+			<div class="loader-cover" aria-hidden="true"></div>
 			<div class="song-text">
 				<p class="title">Changing lyrics</p>
 				{#if loaderSub}
@@ -320,26 +316,11 @@
 		flex-direction: row-reverse;
 		justify-content: flex-start;
 	}
-	/* the album-cover slot becomes a minimal circular loading ring */
+	/* the album-cover slot becomes a minimal circular spinner */
 	.loader-cover {
-		position: relative;
 		flex: none;
 		width: var(--dock-h);
 		height: var(--dock-h);
-		border-radius: 50%;
-		overflow: hidden;
-	}
-	.loader-cover img {
-		width: 100%;
-		height: 100%;
-		object-fit: cover;
-		border-radius: 50%;
-		opacity: 0.45;
-	}
-	.loader-cover::after {
-		content: '';
-		position: absolute;
-		inset: 0;
 		border-radius: 50%;
 		border: 1.5px solid color-mix(in srgb, var(--ink) 22%, transparent);
 		border-top-color: var(--ink);

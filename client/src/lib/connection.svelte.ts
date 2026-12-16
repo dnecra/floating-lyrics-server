@@ -29,6 +29,11 @@ function wsUrl(): string {
  */
 class LyricsConnection {
 	status = $state<Status>('connecting');
+	/**
+	 * True once this socket has told us the playback state (playing or paused). Before that the
+	 * sync's `paused` is only its default, so the page must not act on it.
+	 */
+	playbackKnown = $state(false);
 	/** Theme color taken from the current cover, used by the dynamic theme. */
 	coverSeed = $state<number | null>(null);
 	/** Bumped on every song change so the stage can be rebuilt. */
@@ -149,6 +154,7 @@ class LyricsConnection {
 
 	#open(): void {
 		this.status = 'connecting';
+		this.playbackKnown = false;
 		this.debug.url = wsUrl();
 		const socket = new WebSocket(this.debug.url);
 		this.#socket = socket;
@@ -198,9 +204,11 @@ class LyricsConnection {
 			case 'song_updated':
 			case 'playback_updated':
 				this.#sync.applySong(message.data);
+				this.playbackKnown = true;
 				break;
 			case 'song_progress':
 				this.#sync.applyProgress(message.data);
+				this.playbackKnown = true;
 				break;
 			case 'lyrics_updated':
 				this.#sync.handleLyricsPush(message.data as LyricsPush | undefined);

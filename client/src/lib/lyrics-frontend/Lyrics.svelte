@@ -283,20 +283,24 @@
 		stage.style.setProperty('--feather-d', `${last + tail}px`);
 	}
 
-	// Words never break. If one is wider than the column, its row is set smaller until it fits.
+	// Words never break. If one is wider than the column, the text is set smaller until it fits.
+	// The factor is ONE value for the whole block (a custom property on .lyric-region that every row
+	// inherits), taken from the tightest row. Fitting each row on its own left some lines shrunk and
+	// others at full size whenever the window got narrower (devtools opening, say).
+	const FIT_MIN = 0.25;
 	function fit(els: HTMLElement[]) {
-		const found: [HTMLElement, number][] = [];
+		const now = Number(region.style.getPropertyValue('--fit')) || 1;
+		let next = 1;
 		for (const row of els.flatMap((el) => [...el.querySelectorAll<HTMLElement>(':scope > p')])) {
-			const now = Number(row.style.getPropertyValue('--fit') || 1);
 			let widest = 0;
 			for (const word of row.querySelectorAll<HTMLElement>(':scope > .joined, :scope > .word:not(.loose)')) {
 				widest = Math.max(widest, word.offsetWidth);
 			}
-			const next = widest ? Math.min(1, (now * (row.clientWidth - 1)) / widest) : 1;
-			if (Math.abs(next - now) > 0.01) found.push([row, next]);
+			// `widest` was measured at `now`, so this is the factor that would make it fit exactly
+			if (widest) next = Math.min(next, (now * (row.clientWidth - 1)) / widest);
 		}
-		// written after everything is read, so the page is laid out once
-		for (const [row, next] of found) row.style.setProperty('--fit', String(next));
+		next = Math.max(FIT_MIN, next);
+		if (Math.abs(next - now) > 0.01) region.style.setProperty('--fit', String(next));
 	}
 
 	function rowOf(el: HTMLElement): Row {
@@ -727,15 +731,14 @@
 					{@const text = line.text?.trim() ? line.text : (line.words?.map((w) => w.text).join('') ?? '')}
 					{@const rest = !!line.blank}
 					{@const romanized = !rest && showRoma && !!line.roma}
-					<div class="line" class:unlit={synced && i !== voice} class:romanized class:past-blank={manual === null && i < cutoff} class:spent={rest && lyricMode === 'scroll' && manual === null && i < current - 1}>
+					<div class="line" class:unlit={synced && i !== voice} class:romanized class:past-blank={manual === null && i < cutoff}>
 							{#if romanized}
 								<p class="sub roma" in:reveal={{ open: true }} out:reveal={{ open: false }}>{@render boxes(line.roma ?? '', 80, lit)}</p>
 							{/if}
 							<p class="text">
 								{#if rest}
 									{@const counts = lyricMode === 'scroll' && !!lines[i + 1] && lines[i + 1].t - line.t > COUNTDOWN_MIN_BLANK_MS}
-									<!-- the active blank shows the countdown; once the next line takes over it turns back into the note
-									     and stays for one more line change, so the new active line is not left at the top -->
+									<!-- once the next line is active, the dots turn back into the note and this blank stays as the line above it -->
 									{@const dots = counts && i === current ? countdownDots(lines[i + 1].t, elapsedMs) : 0}
 									<span class="interlude" class:counting={dots > 0}>
 										<span class="word note" data-delay={delay(0, 1)} role="img" aria-label="Instrumental">♪</span>

@@ -40,10 +40,8 @@
 	}
 }
 
-/* Legacy mobile sizing (<= 767px): clamp(16, min(vw*0.09, vh*0.12) - 8, 48) + 16 + 4.
-   Coarse pointers only: a narrow desktop window (or one with devtools docked) must
-   keep the desktop scale, or every line shrinks by a different amount to fit. */
-@media (max-width: 767px) and (pointer: coarse) {
+/* Legacy mobile sizing (<= 767px): clamp(16, min(vw*0.09, vh*0.12) - 8, 48) + 16 + 4. */
+@media (max-width: 767px) {
 	:root {
 		--lyric-size: calc(clamp(16px, min(9vw, 12vh) - 8px, 48px) + 20px);
 	}
@@ -266,8 +264,8 @@ body.lyrics-window-hidden {
 /* each dot fills over its own second */
 .dots i { width: 0.15em; height: 0.15em; border-radius: 50%; background: currentColor; opacity: 0.25; transition: opacity 1s linear; }
 .dots i.lit { opacity: 1; }
-/* the countdown is over: the blank line fades out instead of staying as a line above */
-.line.spent > * { opacity: 0; }
+/* the countdown is over: the dots turn back into the note, and the blank stays as the line above the
+   new active line (it leaves like any other line, once the active line moves on) */
 /* a seek shows the lines it passes, but not the held one */
 .lyric-region.travelling .line.held[data-look='far'] { opacity: 0; }
 @media (prefers-reduced-motion: reduce) {

@@ -99,6 +99,10 @@
 		window.addEventListener('blur', onWindowBlur);
 
 		const disconnectServer = server.connect();
+		// A server that neither answers nor refuses must not leave the page hidden for good.
+		const unreachable = setTimeout(() => {
+			if (server.status === 'connecting') showLyrics();
+		}, 4000);
 		// Wheel resizes the text instead of scrolling: 4px steps, kept inside the
 		// limits the current lyric width allows (see lyric-limits.ts). Wheel down = smaller.
 		const detachWheel = attachWheelResize({
@@ -122,6 +126,7 @@
 			if (consoleVisuals.toggleFancy === toggleFancy) delete consoleVisuals.toggleFancy;
 			root.classList.remove('dev-no-blur', 'dev-no-fancy');
 			detachWheel();
+			clearTimeout(unreachable);
 			disconnectServer();
 		};
 	});
@@ -132,13 +137,22 @@
 
 	// Playback-driven visibility: the server reports paused, stopped and lost
 	// media sessions alike as isPaused, so the whole body fades out with
-	// playback and comes back when it resumes. The body starts hidden (app.html),
-	// so a page load with nothing playing never flashes the window first.
+	// playback and comes back when it resumes. Gated on the socket being open,
+	// so an unreachable server leaves the page visible instead of hiding it.
 	// The console/tray toggle still works in between; this only runs when the
 	// playback state itself changes.
+	//
+	// The body starts hidden (app.html), so a page that loads while nothing plays never flashes.
+	// It is only shown or hidden once the server has actually reported the state; until then, and
+	// while a dropped socket reconnects, it stays as it is. An unreachable server shows the page
+	// (see the timeout in onMount).
 	$effect(() => {
-		const playing = server.status === 'open' && !server.paused;
-		document.body.classList.toggle('lyrics-window-hidden', !playing);
+		const body = document.body;
+		if (server.status === 'open' && server.playbackKnown) {
+			body.classList.toggle('lyrics-window-hidden', server.paused);
+		} else if (server.status === 'closed') {
+			body.classList.remove('lyrics-window-hidden');
+		}
 	});
 	const showRoma = $derived(
 		settings.romanizationMode === 'both' || settings.romanizationMode === 'romanized'
