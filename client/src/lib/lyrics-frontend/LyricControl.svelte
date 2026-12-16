@@ -22,6 +22,8 @@
 		karaoke?: boolean;
 		lyricAnimation?: LyricAnimation;
 		lyricMode?: LyricMode;
+		/** Changes the font size by this many steps; positive is bigger. */
+		onFontStep?: (steps: number) => void;
 	};
 
 	let {
@@ -38,7 +40,8 @@
 		hasWords = false,
 		karaoke = $bindable(true),
 		lyricAnimation = $bindable<LyricAnimation>('bounce'),
-		lyricMode = $bindable<LyricMode>('scroll')
+		lyricMode = $bindable<LyricMode>('scroll'),
+		onFontStep = () => {}
 	}: Props = $props();
 
 	// Width is a percentage of the stage. The font size limits follow it (see lyric-limits.ts)
@@ -72,6 +75,8 @@
 	let reveal = 0; // which button reveal is the latest
 	let drag: { id: number; side: string; left: number; size: number; x: number } | null = null;
 	let frame = 0;
+	const DRAG_STEP = 18; // px of vertical drag per font step
+	let sizing = $state<{ id: number; y: number } | null>(null); // the size grip is held
 
 	function show() {
 		clearTimeout(hideTimer);
@@ -79,7 +84,7 @@
 	}
 	function hideSoon(delay = 350) {
 		clearTimeout(hideTimer);
-		if (inside || hasFocus || drag) return;
+		if (inside || hasFocus || drag || sizing) return;
 		hideTimer = setTimeout(() => (open = false), delay);
 	}
 
@@ -87,7 +92,7 @@
 	// down to the buttons counts too, so the pointer can travel there without losing them.
 	const REACH = 24; // px of slack around the region
 	function overRegion(e: PointerEvent): boolean {
-		if (e.target instanceof Element && e.target.closest('.ctl-item, .edge, .lyric-region')) return true;
+		if (e.target instanceof Element && e.target.closest('.ctl-item, .edge, .font-rail, .lyric-region')) return true;
 		const region = [...document.querySelectorAll<HTMLElement>('.lyric-region')].at(-1);
 		const box = region?.getBoundingClientRect();
 		let area: { left: number; right: number; top: number; bottom: number };
@@ -99,20 +104,27 @@
 			if (!guide) return false;
 			area = guide.getBoundingClientRect();
 		}
-		let { left, right, bottom } = area;
+		let { left, right, top, bottom } = area;
 		if (open) {
+			// the size control sits above the lyrics: the way up to it counts too
+			const rail = document.querySelector('.font-rail')?.getBoundingClientRect();
+			if (rail) {
+				left = Math.min(left, rail.left);
+				right = Math.max(right, rail.right);
+				top = Math.min(top, rail.top);
+			}
 			const items = bar.querySelectorAll('.ctl-item');
 			left = Math.min(left, items[0]?.getBoundingClientRect().left ?? left);
 			right = Math.max(right, items[items.length - 1]?.getBoundingClientRect().right ?? right);
 			bottom = window.innerHeight;
 		}
-		return e.clientX >= left - REACH && e.clientX <= right + REACH && e.clientY >= area.top - REACH && e.clientY <= bottom + REACH;
+		return e.clientX >= left - REACH && e.clientX <= right + REACH && e.clientY >= top - REACH && e.clientY <= bottom + REACH;
 	}
 
 	// (phones and tablets with no mouse attached can still report stray mouse events: ignore them)
 	const hovers = (e: PointerEvent) => e.pointerType !== 'touch' && !matchMedia('(any-hover: none)').matches;
 	function pointerSeen(e: PointerEvent) {
-		if (!hovers(e) || drag) return;
+		if (!hovers(e) || drag || sizing) return;
 		if (overRegion(e)) {
 			inside = true;
 			show();
@@ -134,6 +146,7 @@
 	}
 	function move(e: PointerEvent) {
 		moveDrag(e);
+		moveSize(e);
 		pointerSeen(e);
 	}
 
@@ -215,11 +228,41 @@
 		applyDrag();
 		drag = null;
 		dragging = false;
+		released(e);
+	}
+	// after either drag: put the controls away if the pointer ended up elsewhere
+	function released(e: PointerEvent) {
 		if (e.pointerType === 'touch') hideSoon(IDLE_TOUCH);
 		else {
 			inside = overRegion(e); // the handle may have been let go anywhere
 			hideSoon();
 		}
+	}
+	// Drag the grip up for bigger text, down for smaller.
+	function startSize(e: PointerEvent) {
+		if (e.pointerType === 'mouse' && e.button !== 0) return;
+		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+		sizing = { id: e.pointerId, y: e.clientY };
+		e.preventDefault();
+		show();
+	}
+	function moveSize(e: PointerEvent) {
+		if (!sizing || e.pointerId !== sizing.id) return;
+		const steps = Math.trunc((sizing.y - e.clientY) / DRAG_STEP);
+		if (!steps) return;
+		sizing.y -= steps * DRAG_STEP;
+		onFontStep(steps);
+	}
+	function endSize(e: PointerEvent) {
+		if (sizing?.id !== e.pointerId) return;
+		sizing = null;
+		released(e);
+	}
+	function sizeKey(e: KeyboardEvent) {
+		if (e.key === 'ArrowUp') onFontStep(1);
+		else if (e.key === 'ArrowDown') onFontStep(-1);
+		else return;
+		e.preventDefault();
 	}
 	function nudge(e: KeyboardEvent) {
 		const step = e.shiftKey ? 4 : 1;
@@ -237,8 +280,8 @@
 	onpointerover={pointerSeen}
 	onpointerout={pointerGone}
 	onpointerdown={touched}
-	onpointerup={endDrag}
-	onpointercancel={endDrag}
+	onpointerup={(e) => { endDrag(e); endSize(e); }}
+	onpointercancel={(e) => { endDrag(e); endSize(e); }}
 />
 
 <div
@@ -260,7 +303,7 @@
 	}}
 >
 			<button class="ctl-item" type="button" onclick={cyclePlace} aria-label={`Lyrics position: ${place}`}>
-				<svg viewBox="0 0 16 16" aria-hidden="true">
+				<svg class="large" viewBox="0 0 16 16" aria-hidden="true">
 					<rect x="1.2" y="2.7" width="13.6" height="10.6" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.3" />
 					<rect x={place === 'left' ? 3.3 : place === 'right' ? 8.7 : 6} y="5" width="4" height="6" rx="1" fill="currentColor" />
 				</svg>
@@ -275,19 +318,23 @@
 			</button>
 
 			<button class="ctl-item" type="button" onclick={() => (lyricAnimation = lyricAnimation === 'bounce' ? 'none' : 'bounce')} aria-label={`Bounce: ${lyricAnimation === 'bounce' ? 'on' : 'off'}`} aria-pressed={lyricAnimation === 'bounce'}>
-				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
-					<path d="M2 12.8h12" opacity=".65" />
-					<path d="M3.2 9.2c1.1-3.7 2.3-5.5 4.2-5.5s3.1 1.8 4.2 5.5" />
-					<circle cx="7.4" cy="10.1" r="1.8" fill="currentColor" stroke="none" />
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+					<g opacity={lyricAnimation === 'bounce' ? 1 : 0.5}>
+						<circle cx="10" cy="6" r="4.5" />
+						<path d="M6 4a4.5 4.5 0 1 0 6 6M4 6a4.5 4.5 0 1 0 6 6" />
+					</g>
+					{#if lyricAnimation !== 'bounce'}<path d="M2 2l12 12" />{/if}
 				</svg>
 				<span class="label">Bounce · {lyricAnimation === 'bounce' ? 'on' : 'off'}</span>
 			</button>
 
 			<button class="ctl-item" class:on={karaoke && hasWords} type="button" disabled={!hasWords} onclick={() => (karaoke = !karaoke)} aria-pressed={karaoke && hasWords} aria-label="Word Sync">
-				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
-					<path d="M2 3.2h4.1M2 6.1h2.2M9.9 3.2H14M11.8 6.1H14M2 12.8h3.2M10.8 12.8H14" opacity=".7" />
-					<rect x="5.5" y="5.1" width="5" height="5.8" rx="1.5" fill="currentColor" fill-opacity=".18" />
-					<path d="M8 6.2v3.6M6.7 8h2.6" />
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor">
+					<!-- two rows of words, filled up to the one being sung -->
+					<rect x="1" y="3.5" width="7.5" height="3.4" rx="1.7" />
+					<rect x="10" y="3.5" width="5" height="3.4" rx="1.7" />
+					<rect x="1" y="9.1" width="4.5" height="3.4" rx="1.7" />
+					<rect x="7" y="9.1" width="8" height="3.4" rx="1.7" opacity={karaoke && hasWords ? 0.3 : 1} />
 				</svg>
 				<span class="label">Word Sync · {!hasWords ? 'unavailable' : karaoke ? 'on' : 'off'}</span>
 			</button>
@@ -301,11 +348,12 @@
 				aria-pressed={romanizationMode !== 'off'}
 				aria-label="Translation mode"
 			>
-				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
-					<path d="M1.8 3.1h7.4v6.1H5.1l-2.1 1.5V9.2H1.8z" />
-					<path d="M4 5.1h3M5.5 4.6c0 1.4-.7 2.5-1.7 3.2M4.5 6.5c.5.7 1.1 1.1 1.8 1.4" />
-					<path d="M8.7 7.4h5.5v5.1h-2.1l-1.7 1.4v-1.4H8.7z" />
-					<path d="m10.2 11 1.2-2.2 1.2 2.2m-1.8-.8h1.2" />
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+					<g opacity={hasSubs && romanizationMode === 'off' ? 0.5 : 1}>
+						<path d="M1.3 3.3h8M5.3 1.4v1.9M7.6 3.3C7 6.7 4.6 9.2 1.6 10.4M3.2 5.4c1 2.3 2.8 4 5 4.9" />
+						<path d="m7.8 14.6 3.4-7.8 3.4 7.8M9.1 12h4.2" />
+					</g>
+					{#if hasSubs && romanizationMode === 'off'}<path d="M2 14.5 14.5 2" />{/if}
 				</svg>
 				<span class="label">Translation · {hasSubs ? romanizationMode : 'unavailable'}</span>
 			</button>
@@ -316,7 +364,9 @@
 				onclick={() => (fontFamily = nextInCycle(LYRIC_FONTS, fontFamily))}
 				aria-label={`Font: ${FONT_FAMILY_NAMES[fontFamily]}`}
 			>
-				<span class="glyph" aria-hidden="true">Aa</span>
+				<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+					<path d="M2.5 5V2.5h11V5M8 2.5v11M5.5 13.5h5" />
+				</svg>
 				<span class="label">Font · {FONT_FAMILY_NAMES[fontFamily]}</span>
 			</button>
 
@@ -363,11 +413,32 @@
 
 <!-- lies over the lyric column; its edges are the drag handles -->
 <div class="width-guide" data-visible={open} style:width={`${width}%`} role="group" aria-label="Lyrics width">
-	<div class={`scroll-hint ${place === 'right' ? 'at-start' : 'at-end'}`} aria-hidden="true">
-		<svg viewBox="0 0 20 28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-			<path class="scroll-arrow scroll-arrow-up" d="m5 9 5-5 5 5" />
-			<path class="scroll-arrow scroll-arrow-down" d="m5 19 5 5 5-5" />
-		</svg>
+	<div
+		class={`font-rail ${place === 'right' ? 'at-start' : 'at-end'}`}
+		class:sizing={!!sizing}
+		role="group"
+		aria-label="Font size"
+		onfocusin={(e) => {
+			hasFocus = (e.target as HTMLElement).matches(':focus-visible');
+			if (hasFocus) show();
+		}}
+		onfocusout={() => {
+			hasFocus = false;
+			hideSoon();
+		}}
+	>
+		<button class="size-btn" type="button" aria-label="Increase font size" title="Bigger text" onclick={() => onFontStep(1)}>
+			<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 13.5 5 3l4 10.5M2.5 10h5M12.5 3v5M10 5.5h5" /></svg>
+		</button>
+		<button class="size-grip" type="button" aria-label="Font size: drag up or down" title="Drag or scroll to resize" onpointerdown={startSize} onkeydown={sizeKey}>
+			<svg viewBox="0 0 16 16" aria-hidden="true">
+				<path class="scroll-arrow" d="m4 6 4-4 4 4" />
+				<path class="scroll-arrow scroll-arrow-down" d="m4 10 4 4 4-4" />
+			</svg>
+		</button>
+		<button class="size-btn" type="button" aria-label="Decrease font size" title="Smaller text" onclick={() => onFontStep(-1)}>
+			<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 13.5 5 3l4 10.5M2.5 10h5M10 5.5h5" /></svg>
+		</button>
 	</div>
 	{#each place === 'left' ? ['end'] : place === 'right' ? ['start'] : ['start', 'end'] as side (side)}
 		<button
@@ -456,6 +527,10 @@
 		height: clamp(13px, 0.9vw, 16px);
 		pointer-events: none;
 	}
+	.ctl-item svg.large {
+		width: clamp(16px, 1.15vw, 20px);
+		height: clamp(16px, 1.15vw, 20px);
+	}
 	.swatch {
 		width: 14px;
 		height: 14px;
@@ -510,27 +585,51 @@
 		transition: opacity 0.2s;
 	}
 	.width-guide[data-visible='false'] { opacity: 0; }
-	.scroll-hint {
+	.font-rail {
 		position: absolute;
-		top: 50%;
+		z-index: 1;
+		/* stays clear of the width grip on short windows */
+		top: min(50%, calc(76% - 72px));
 		translate: 0 -50%;
-		width: 28px;
-		height: 36px;
-		display: grid;
-		place-items: center;
-		border: 1px solid rgba(255, 255, 255, 0.2);
-		border-radius: 999px;
-		background: rgba(12, 12, 12, 0.48);
-		color: rgba(255, 255, 255, 0.82);
-		 pointer-events: none;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 14px;
+		color: #fff;
+		filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.85));
 		opacity: 0;
 		transition: opacity 0.3s ease;
 	}
-	/* Center the indicator on the same vertical edge as the active width drag handle. */
-	.scroll-hint.at-end { right: -14px; }
-	.scroll-hint.at-start { left: -14px; }
-	.width-guide[data-visible='true'] .scroll-hint { opacity: 1; }
-	.scroll-hint svg { width: 14px; height: 22px; overflow: visible; }
+	/* beside the dashed line, not on it */
+	.font-rail.at-end { right: -36px; }
+	.font-rail.at-start { left: -36px; }
+	.width-guide[data-visible='true'] .font-rail { opacity: 1; }
+	.width-guide[data-visible='true'] .font-rail button { pointer-events: auto; }
+	.font-rail button {
+		display: grid;
+		place-items: center;
+		width: 26px;
+		height: 26px;
+		padding: 0;
+		border: 0;
+		border-radius: 6px;
+		background: none;
+		color: inherit;
+		opacity: 0.75;
+		cursor: pointer;
+		pointer-events: none;
+		transition: opacity 0.18s, scale 0.18s;
+		-webkit-tap-highlight-color: transparent;
+	}
+	.font-rail button:hover, .font-rail.sizing .size-grip { opacity: 1; scale: 1.15; }
+	.font-rail button:active { scale: 0.95; }
+	.font-rail button:focus-visible { outline: 2px solid #fff; }
+	.font-rail .size-grip { cursor: ns-resize; touch-action: none; }
+	.font-rail .size-btn { position: relative; width: 16px; height: 16px; border-radius: 4px; }
+	.font-rail .size-btn::after { content: ''; position: absolute; inset: -6px; } /* easier to hit */
+	.font-rail .size-btn svg { width: 11px; height: 11px; stroke-width: 1.8; }
+	.font-rail svg { width: 18px; height: 18px; overflow: visible; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+	.sizing .scroll-arrow { animation-play-state: paused; }
 	.scroll-arrow { animation: scroll-nudge 1.35s ease-in-out infinite; }
 	.scroll-arrow-down { animation-delay: 0.18s; }
 	@keyframes scroll-nudge {
@@ -582,7 +681,7 @@
 	@media (prefers-reduced-motion: reduce) {
 		.ctl-item,
 		.label,
-		.scroll-hint {
+		.font-rail {
 			transition: none;
 		}
 		.scroll-arrow { animation: none; }

@@ -2,8 +2,8 @@
 	import { animate, motionValue, type AnimationPlaybackControls, type MotionValue } from 'motion';
 	import { onMount, untrack } from 'svelte';
 	import type { LyricMode, LyricAnimation, Line, Place, TimedWord } from './types';
-	import { words } from './words';
-	import { SCROLL_LEAD_MS } from './timing';
+	import { isNote, words } from './words';
+	import { ahead, countdownDots, COUNTDOWN_MIN_BLANK_MS, BROWSE_REST_MS, REPLAY_MS } from './timing';
 	import { waveReach, waveScale } from './wave-plan';
 
 	type Props = {
@@ -97,11 +97,11 @@
 		});
 		return out;
 	}
-	const NOTE = /^[\s♪♫♬♩🎵🎶\uFE0F]*$/u;
-	const isNote = (s: string) => NOTE.test(s);
 	// each row starts its own wave after the one above it
 	const ROW = 240;
-	const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+	// one query object for the lifetime of the page; `.matches` always reads the live value
+	let reducedMotion: MediaQueryList | undefined;
+	const calm = () => (reducedMotion ??= matchMedia('(prefers-reduced-motion: reduce)')).matches;
 	let devFancyDisabled = $state(false);
 	const fancyOff = () => devFancyDisabled;
 
@@ -128,12 +128,21 @@
 	let positioned = $state(false); // reveal only after the first layout has been applied
 	let manual = $state<number | null>(null);
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let enterTimer: ReturnType<typeof setTimeout> | undefined;
 	const current = $derived(active); // only changes when the line number does
 
 	// Karaoke lights only what has been sung. Lines scroll in early (SCROLL_LEAD_MS), so the
 	// line being sung can still be the one before the active line.
 	const synced = $derived(karaoke && lines.some((line) => line.words?.length));
 	const voice = $derived(elapsedMs < (lines[current]?.t ?? 0) ? current - 1 : current);
+
+	// Scroll mode: during a blank line the next line stays hidden until the countdown starts.
+	const holding = $derived(
+		lyricMode === 'scroll' &&
+			!!lines[current]?.blank &&
+			!!lines[current + 1] &&
+			countdownDots(lines[current + 1].t, elapsedMs) === 0
+	);
 
 	// the line that was active just before, so its glow can finish instead of being cut
 	let before = $state(-1);
@@ -155,9 +164,10 @@
 		});
 		classObserver.observe(root, { attributes: true, attributeFilter: ['class'] });
 		void stage.offsetHeight; // lay out once so the font starts loading
-		const wait = new Promise((done) => setTimeout(done, 1200));
+		let waitTimer: ReturnType<typeof setTimeout> | undefined;
+		const wait = new Promise((done) => (waitTimer = setTimeout(done, 1200)));
 		Promise.race([document.fonts.ready, wait]).then(() => requestAnimationFrame(() => alive && (ready = true)));
-		return () => { alive = false; classObserver.disconnect(); };
+		return () => { alive = false; clearTimeout(waitTimer); classObserver.disconnect(); };
 	});
 
 	// tell the mover whenever the stage or any line changes size
@@ -226,7 +236,7 @@
 	// of the page. The middle position centres the active line on the screen instead. The bottom
 	// slot is reserved even after the last line, so the active line stays in the middle.
 	// Browsing can bring any line into that middle slot.
-	function layout(els: HTMLElement[], index: number, view: number, browsing: number | null) {
+	function layout(els: HTMLElement[], index: number, view: number, browsing: number | null, hold = false) {
 		const at = (i: number) => els[Math.min(Math.max(i, 0), els.length - 1)];
 		const bottom = (i: number) => at(i).offsetTop + at(i).offsetHeight;
 		const middle = (i: number) => at(i).offsetTop + at(i).offsetHeight / 2;
@@ -242,7 +252,7 @@
 		const tail = (parseFloat(getComputedStyle(els[0]).fontSize) || 32) * (single ? 0.25 : 0.6);
 		// before the first line, the first line waits at the focus
 		const focus = Math.max(index, 0);
-		const anchor = (single ? bottom(focus) : slot(focus)) + tail;
+		const anchor = (single || hold ? bottom(focus) : slot(focus)) + tail;
 		let follow = view - anchor;
 		let ceil = view - tail - slot(0);
 		let floor = view - tail - slot(els.length - 1);
@@ -259,10 +269,11 @@
 
 	// The mask: solid over the active line, softening across the previous and next
 	// lines, and clear only beyond them. Measured from the resting layout, so browsing does not move it.
-	function feather(tops: number[], heights: number[], index: number, follow: number, anchor: number, tail: number) {
+	function feather(tops: number[], heights: number[], index: number, follow: number, anchor: number, tail: number, hold: boolean) {
 		const i = Math.min(Math.max(index, 0), tops.length - 1);
 		const top = tops[i] + follow;
-		const end = top + heights[i];
+		// a held blank has nothing under it: keep the mask solid there, so its rise is not cut
+		const end = top + heights[i] + (hold ? tail : 0);
 		const above = i > 0 ? tops[i] - tops[i - 1] : heights[i];
 		const last = Math.max(anchor - tail + follow, end);
 		stage.style.setProperty('--feather-tail', `${tail}px`);
@@ -322,7 +333,7 @@
 		if (!els.length || !view) return;
 
 		fit(els);
-		const { S, anchor, follow, tail } = layout(els, index, view, browsing);
+		const { S, anchor, follow, tail } = layout(els, index, view, browsing, holding && browsing === null);
 		const focus = Math.max(index, 0);
 		const shown = (i: number) => {
 			const around = lyricMode === 'single' ? 0 : 1; // lines shown each side of the active one
@@ -334,7 +345,8 @@
 
 		// for zoom to scale around: the screen's centre, or the bottom of the kept lines
 		drawnAt = place === 'middle' && lyricMode !== 'single' ? window.innerHeight / 2 - stage.offsetTop : anchor - tail + follow;
-		feather(tops, heights, index, follow, anchor, tail);
+		const hold = holding && browsing === null;
+		feather(tops, heights, index, follow, anchor, tail, hold);
 		const relaid = !same(tops, lastTops) || view !== lastView || place !== lastPlace || lyricMode !== lastMode;
 		let regionTop = Infinity;
 		let regionBottom = -Infinity;
@@ -350,7 +362,7 @@
 						? 'browse'
 						: lastBrowsing
 							? 'release' // back to following after browsing
-							: forward >= 1 && forward <= STEP_MAX && Math.abs(S - lastS) < view * 0.9
+							: forward >= 0 && forward <= STEP_MAX && Math.abs(S - lastS) < view * 0.9
 								? 'step'
 								: 'seek'
 		const still = calm() || fancyOff() || document.hidden || performance.now() < quietUntil;
@@ -377,7 +389,10 @@
 		const entering = (i: number) => ENTER_DELAY + ENTER_STAGGER * Math.min(Math.max(i - focus + 1, 0), 3);
 		if (mode === 'enter' && !still) {
 			region.classList.add('entering');
-			setTimeout(() => region.classList.remove('entering'), (ENTER_DELAY + ENTER_STAGGER * 3 + ENTER_TIME) * 1000);
+			// a held blank rises from below the stage's edge and is the only line showing: unclip it meanwhile
+			region.classList.toggle('solo', hold);
+			clearTimeout(enterTimer);
+			enterTimer = setTimeout(() => region.classList.remove('entering', 'solo'), (ENTER_DELAY + ENTER_STAGGER * 3 + ENTER_TIME) * 1000);
 		}
 
 		// every line is drawn and placed on every move, so none can be left at a stale offset
@@ -417,7 +432,16 @@
 				regionBottom = Math.max(regionBottom, rest + h);
 			}
 			if (mode === 'enter') el.style.setProperty('--enter-delay', `${entering(i)}s`);
-			el.dataset.look = browsing !== null ? 'browsing' : i === index ? 'active' : shown(i) && whole ? 'near' : 'far';
+			// the held line keeps its place in the layout; it is only not painted
+			const held = holding && browsing === null && i === index + 1;
+			// middle keeps the blank centred, so the block stays put at the countdown: scroll the new line in by itself
+			const arriving = !held && el.classList.contains('held') && mode === 'none' && !still;
+			el.classList.toggle('held', held);
+			if (arriving) {
+				row.y.jump(S + h);
+				glide(row, S, SPRING.follow);
+			}
+			el.dataset.look = browsing !== null ? 'browsing' : i === index ? 'active' : shown(i) && whole && !held ? 'near' : 'far';
 		}
 
 		// where the lyrics rest, in the stage's coordinates: LyricControl uses it as the hover area
@@ -450,6 +474,7 @@
 		void showTr;
 		void place;
 		void lyricMode;
+		void holding;
 		const index = active;
 		const browsing = manual;
 		if (!ready || !songInfoReady) return;
@@ -542,7 +567,6 @@
 	// When the clock is corrected the active line can step back a line and forward again. That is
 	// the same line coming back, not a new one: it must not bounce a second time.
 	const played = new WeakMap<HTMLElement, { at: number; kind: LyricAnimation }>();
-	const REPLAY_MS = 2500;
 	$effect(() => {
 		void fancyOff();
 		if (fancyOff() || lyricAnimation !== 'bounce') {
@@ -565,7 +589,7 @@
 		const room = untrack(() => {
 			const next = lines[current + 1];
 			// paused or on the last line, the line stays up as long as it takes
-			return playing && next ? next.t - (elapsedMs + SCROLL_LEAD_MS) : Infinity;
+			return playing && next ? next.t - ahead(elapsedMs) : Infinity;
 		});
 		const scale = waveScale(full, room);
 		if (!scale) return;
@@ -621,7 +645,7 @@
 		if (!document.hidden) quietUntil = performance.now() + QUIET;
 		driftRun?.stop();
 		drift.jump(0);
-		region.classList.remove('travelling', 'entering');
+		region.classList.remove('travelling', 'entering', 'solo');
 		[...waves.keys()].forEach(settle);
 		rows().forEach((el) => rowOf(el).y.jump(lastS));
 	}
@@ -648,14 +672,14 @@
 	function scrollLines(delta: number) {
 		const els = rows();
 		if (!els.length || lyricMode === 'single') return;
-		const { follow, floor, ceil } = layout(els, active, stage.clientHeight, null);
+		const { follow, floor, ceil } = layout(els, active, stage.clientHeight, null, holding);
 		manual = Math.max(floor, Math.min(ceil, (manual ?? follow) - delta));
 		rest();
 	}
-	// back to following 3s after browsing, but never while a finger is still down
+	// back to following after browsing (BROWSE_REST_MS), but never while a finger is still down
 	function rest() {
 		clearTimeout(timer);
-		timer = setTimeout(() => (drag ? rest() : (manual = null)), 3000);
+		timer = setTimeout(() => (drag ? rest() : (manual = null)), BROWSE_REST_MS);
 	}
 
 	let drag: { id: number; start: number; y: number; moved: boolean } | null = null;
@@ -674,7 +698,7 @@
 		if (e.pointerId === drag?.id) drag = null;
 	}
 
-	$effect(() => () => { clearTimeout(timer); clearTimeout(modeFadeTimer); });
+	$effect(() => () => { clearTimeout(timer); clearTimeout(modeFadeTimer); clearTimeout(enterTimer); });
 </script>
 
 {#snippet boxes(text: string, start: number, on: boolean)}
@@ -701,15 +725,23 @@
 				{#each lines as line, i (i)}
 					{@const lit = i === current || i === before}
 					{@const text = line.text?.trim() ? line.text : (line.words?.map((w) => w.text).join('') ?? '')}
-					{@const rest = isNote(text)}
+					{@const rest = !!line.blank}
 					{@const romanized = !rest && showRoma && !!line.roma}
-					<div class="line" class:unlit={synced && i !== voice} class:romanized class:past-blank={manual === null && i < cutoff}>
+					<div class="line" class:unlit={synced && i !== voice} class:romanized class:past-blank={manual === null && i < cutoff} class:spent={rest && lyricMode === 'scroll' && manual === null && i < current}>
 							{#if romanized}
 								<p class="sub roma" in:reveal={{ open: true }} out:reveal={{ open: false }}>{@render boxes(line.roma ?? '', 80, lit)}</p>
 							{/if}
 							<p class="text">
 								{#if rest}
-									<span class="word note" data-delay={delay(0, 1)} role="img" aria-label="Instrumental">♪</span>
+									{@const counts = lyricMode === 'scroll' && !!lines[i + 1] && lines[i + 1].t - line.t > COUNTDOWN_MIN_BLANK_MS}
+									<!-- the line just left keeps its lit dots while it fades out -->
+									{@const dots = counts && (i === current || i === current - 1) ? countdownDots(lines[i + 1].t, elapsedMs) : 0}
+									<span class="interlude" class:counting={dots > 0}>
+										<span class="word note" data-delay={delay(0, 1)} role="img" aria-label="Instrumental">♪</span>
+										{#if counts}
+											<span class="dots" aria-hidden="true">{#each [1, 2, 3] as n (n)}<i class:lit={n <= dots}></i>{/each}</span>
+										{/if}
+									</span>
 								{:else if karaoke && line.words?.length}
 									{@const timed = timedTokens(line.words)}
 									{#each joinWords(timed) as group, g (g)}{#if typeof group === 'string'}{group}{:else if group.length > 1}<span class="joined">{#each group as part (part.k)}{@render chunk(part, i, lit, timed.length, romanized)}{/each}</span>{:else}{@render chunk(group[0], i, lit, timed.length, romanized)}{/if}{/each}

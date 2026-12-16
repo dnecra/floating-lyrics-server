@@ -225,6 +225,7 @@
 			forceVisible={holdControls}
 			{hasSubs}
 			{hasWords}
+			onFontStep={(steps) => settings.stepFont(steps)}
 			bind:karaoke={settings.karaoke}
 			bind:lyricAnimation={settings.lyricAnimation}
 			bind:lyricMode={settings.lyricMode}

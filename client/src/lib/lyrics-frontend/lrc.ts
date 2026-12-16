@@ -1,4 +1,6 @@
+import { BLANK_TARGET_GAP_MS, GAP_FILL_THRESHOLD_MS, PLAIN_LINE_MS } from './timing';
 import type { Line, TimedWord } from './types';
+import { isNote } from './words';
 
 /** One parsed LRC line. `sourceIndex` is its index in the raw split, like the server. */
 type TimedLine = { t: number; text: string; sourceIndex: number; words?: TimedWord[] };
@@ -113,19 +115,28 @@ function firstString(...values: unknown[]): string {
 	return '';
 }
 
-/** Legacy gap-fill thresholds: mid-gap blanks only for gaps over 20s, 5s in. */
-const GAP_FILL_THRESHOLD_MS = 20_000;
-const BLANK_TARGET_GAP_MS = 5_000;
+/**
+ * Collapses a run of blank lines into one. The first one stays, so it lasts from
+ * its own start until the next text line. A run that opens the song also takes
+ * over the silence before it.
+ */
+export function mergeBlankLines(lines: Line[]): Line[] {
+	const out = lines.filter((line, i) => !(line.blank && lines[i - 1]?.blank));
+	if (out[0]?.blank && out[0].t > 0) out[0] = { ...out[0], t: 0 };
+	return out;
+}
 
 /**
  * Injects instrumental blank lines the way the legacy client does: a leading
  * blank when the first line starts late, a mid-gap blank inside long gaps
  * between two text lines, and a trailing blank after the last text line
  * (clamped just before the song ends when the duration is known).
+ * A line that is only music notes already counts as a blank, so it never gets
+ * a second one next to it.
  */
 export function injectBlankLines(lines: Line[], durationSeconds = 0): Line[] {
 	if (!lines.length) return lines;
-	const isBlank = (line: Line | undefined) => !line || !(line.text ?? '').trim();
+	const isBlank = (line: Line | undefined) => !line || isNote(line.text ?? '');
 	const out: Line[] = [];
 
 	const first = lines[0];
@@ -181,7 +192,7 @@ export function lyricsToLines(data: unknown, durationSeconds = 0): Line[] {
 		if (plain) {
 			main = plain
 				.split(/\r?\n/)
-				.map((text, sourceIndex) => ({ t: sourceIndex * 4000, text: text.trim(), sourceIndex }))
+				.map((text, sourceIndex) => ({ t: sourceIndex * PLAIN_LINE_MS, text: text.trim(), sourceIndex }))
 				.filter((line) => line.text);
 		}
 	}
@@ -195,7 +206,7 @@ export function lyricsToLines(data: unknown, durationSeconds = 0): Line[] {
 		.map((line) => {
 			const romaText = resolveAssist(romaMap, line);
 			const translationText = resolveAssist(translationMap, line);
-			const out: Line = { t: line.t, text: line.text, blank: !line.text.trim() };
+			const out: Line = { t: line.t, text: line.text, blank: isNote(line.text) };
 			if (line.words?.length) out.words = line.words;
 			if (romaText && romaText !== line.text) out.roma = romaText;
 			if (translationText && translationText !== line.text && translationText !== romaText) {
@@ -203,5 +214,5 @@ export function lyricsToLines(data: unknown, durationSeconds = 0): Line[] {
 			}
 			return out;
 		});
-	return injectBlankLines(mapped, durationSeconds);
+	return injectBlankLines(mergeBlankLines(mapped), durationSeconds);
 }

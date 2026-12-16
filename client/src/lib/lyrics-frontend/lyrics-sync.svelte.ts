@@ -1,5 +1,5 @@
 import { lyricsToLines } from './lrc';
-import { SCROLL_LEAD_MS } from './timing';
+import { LYRICS_RETRY_DELAYS_MS, nextTickDelay, resolveActive } from './timing';
 import type { Line, SongData } from './types';
 
 export type LyricsState = 'idle' | 'loading' | 'ready' | 'missing';
@@ -28,11 +28,13 @@ export type LyricsSyncOptions = {
  * reacts through the `on*` options.
  */
 export class LyricsSync {
-	song = $state<SongData | null>(null);
+	// `song` and `lines` are only ever replaced, never edited in place, so they skip
+	// Svelte's deep proxy (every line and word timing would otherwise be wrapped).
+	song = $state.raw<SongData | null>(null);
 	elapsed = $state(0);
 	duration = $state(0);
 	paused = $state(true);
-	lines = $state<Line[]>([]);
+	lines = $state.raw<Line[]>([]);
 	active = $state(-1);
 	state = $state<LyricsState>('idle');
 
@@ -42,6 +44,10 @@ export class LyricsSync {
 	#baseAt = 0;
 	#fetchKey = '';
 	#fetchId = 0;
+	/** The last lyrics payload, kept so the lines can be rebuilt when the duration turns up late. */
+	#rawLyrics: unknown = null;
+	#retryTimer: ReturnType<typeof setTimeout> | undefined;
+	#retryCount = 0;
 
 	constructor(options: LyricsSyncOptions = {}) {
 		this.#options = options;
@@ -76,10 +82,11 @@ export class LyricsSync {
 			this.state = 'loading';
 			this.#fetchKey = '';
 			this.#fetchId++; // invalidate any in-flight request for the previous song
+			this.#dropLyricsSource();
 		}
 		const merged: SongData = { ...(changed ? {} : this.song), ...next, videoId };
 		this.song = merged;
-		this.duration = Number(merged.songDuration) || 0;
+		this.#setDuration(Number(merged.songDuration) || 0);
 		this.#options.onSong?.(merged, changed);
 		this.#anchor(
 			Number(merged.elapsedSeconds) || 0,
@@ -96,7 +103,7 @@ export class LyricsSync {
 		if (!data || typeof data !== 'object') return;
 		const progress = data as SongData;
 		if (progress.videoId && this.song && progress.videoId !== this.song.videoId) return;
-		if (Number(progress.songDuration) > 0) this.duration = Number(progress.songDuration);
+		if (Number(progress.songDuration) > 0) this.#setDuration(Number(progress.songDuration));
 		const isPaused = typeof progress.isPaused === 'boolean' ? progress.isPaused : this.paused;
 		this.#anchor(
 			Number(progress.elapsedSeconds) || 0,
@@ -159,6 +166,8 @@ export class LyricsSync {
 			this.#log(`lyrics ${status}`);
 			if (!response.ok) {
 				this.state = this.lines.length ? 'ready' : 'missing';
+				// a missing song (404) will not appear by asking again; a struggling server might
+				if (response.status >= 500 || response.status === 429) this.#retryLater(song, request);
 				return;
 			}
 			const payload = (await response.json()) as { success?: boolean; data?: unknown };
@@ -171,14 +180,52 @@ export class LyricsSync {
 			this.#log(`lyrics failed: ${error}`);
 			this.#fetchKey = ''; // allow a later retry
 			this.state = this.lines.length ? 'ready' : 'missing';
+			this.#retryLater(song, request);
 		}
 	}
 
+	/** Asks again after a network error or a server failure, a few times with growing pauses. */
+	#retryLater(song: SongData, request: number): void {
+		const delay = LYRICS_RETRY_DELAYS_MS[this.#retryCount];
+		if (delay === undefined || this.lines.length) return;
+		this.#retryCount++;
+		this.#log(`lyrics retry ${this.#retryCount}/${LYRICS_RETRY_DELAYS_MS.length} in ${delay / 1000} s`);
+		clearTimeout(this.#retryTimer);
+		this.#retryTimer = setTimeout(() => {
+			// the song changed, or lyrics arrived another way (a server push) in the meantime
+			if (request !== this.#fetchId || this.lines.length) return;
+			this.#fetchKey = '';
+			void this.fetchLyrics(song);
+		}, delay);
+	}
+
+	/** Forgets the current lyrics payload and any pending retry. */
+	#dropLyricsSource(): void {
+		this.#rawLyrics = null;
+		this.#retryCount = 0;
+		clearTimeout(this.#retryTimer);
+		this.#retryTimer = undefined;
+	}
+
 	setLyrics(data: unknown): void {
+		clearTimeout(this.#retryTimer);
+		this.#retryCount = 0;
+		this.#rawLyrics = data;
+		this.#applyLines(data);
+	}
+
+	#applyLines(data: unknown): void {
 		this.lines = lyricsToLines(data, this.duration);
 		this.state = this.lines.length ? 'ready' : 'missing';
 		this.#syncActive(this.elapsed);
 		if (!this.paused) this.#startClock(); // the next line's time may have changed
+	}
+
+	#setDuration(seconds: number): void {
+		const known = this.duration > 0;
+		this.duration = seconds;
+		// lyrics that arrived before the duration did were built without the trailing-blank clamp
+		if (!known && seconds > 0 && this.#rawLyrics) this.#applyLines(this.#rawLyrics);
 	}
 
 	// ------------------------------------------------------------------
@@ -193,6 +240,7 @@ export class LyricsSync {
 		this.state = 'idle';
 		this.#fetchKey = '';
 		this.#fetchId++;
+		this.#dropLyricsSource();
 	}
 
 	/** Called when the socket closes: freeze the clock and show the paused state. */
@@ -246,25 +294,12 @@ export class LyricsSync {
 		}
 	}
 
-	// No per-frame loop: sleep until something on screen can change, which is
-	// the next lyric line or the next second of the clock.
+	// No per-frame loop: sleep until something on screen can change (see nextTickDelay).
 	#tick = (): void => {
 		const value = this.#estimate(performance.now());
 		this.elapsed = value;
 		this.#syncActive(value);
-		const ms = value * 1000;
-		const nextLine = this.lines[this.active + 1]?.t ?? Infinity;
-		// Word-synced lines also need a tick at each line start and word boundary. The previous
-		// line counts too: it is still being sung while the next one scrolls in early.
-		let nextWord = Infinity;
-		for (const line of [this.lines[this.active - 1], this.lines[this.active]]) {
-			if (!line) continue;
-			for (const t of [line.t, ...(line.words?.map((word) => word.t) ?? [])]) {
-				if (t > ms && t < nextWord) nextWord = t;
-			}
-		}
-		const wait = Math.min(nextLine - SCROLL_LEAD_MS - ms, nextWord - ms, 1000 - (ms % 1000));
-		this.#clock = setTimeout(this.#tick, Math.max(10, wait) + 1);
+		this.#clock = setTimeout(this.#tick, nextTickDelay(this.lines, this.active, value * 1000));
 	};
 
 	#startClock(): void {
@@ -278,22 +313,7 @@ export class LyricsSync {
 	}
 
 	#syncActive(seconds: number): void {
-		const ms = seconds * 1000 + SCROLL_LEAD_MS;
-		const lines = this.lines;
-		let low = 0;
-		let high = lines.length - 1;
-		let index = -1;
-		while (low <= high) {
-			const mid = (low + high) >> 1;
-			if (lines[mid].t <= ms) {
-				index = mid;
-				low = mid + 1;
-			} else {
-				high = mid - 1;
-			}
-		}
-		// a server sample can land slightly behind our own clock: don't flip back a line for that
-		if (index === this.active - 1 && lines[this.active] && lines[this.active].t - ms < 400) return;
+		const index = resolveActive(this.lines, this.active, seconds * 1000);
 		if (index !== this.active) this.active = index;
 	}
 
