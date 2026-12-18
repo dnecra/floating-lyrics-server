@@ -237,10 +237,17 @@ class LyricsConnection {
 		}
 		const image = new Image();
 		image.crossOrigin = 'anonymous';
+		// Only a fully loaded cover is sampled; one that never finishes must not
+		// keep the previous song's theme forever.
+		const timer = setTimeout(() => {
+			if (src === this.#lastCover) this.coverSeed = null;
+		}, 5000);
 		image.onerror = () => {
+			clearTimeout(timer);
 			if (src === this.#lastCover) this.coverSeed = null;
 		};
 		image.onload = async () => {
+			clearTimeout(timer);
 			if (src !== this.#lastCover) return;
 			const canvas = document.createElement('canvas');
 			canvas.width = canvas.height = 64;

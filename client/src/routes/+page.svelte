@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { fade } from 'svelte/transition';
 	import { MediaQuery } from 'svelte/reactivity';
 	import AmbientBg from '#lib/ambient-bg.svelte';
 	import DebugPanel from '#lib/DebugPanel.svelte';
@@ -251,10 +250,12 @@
 >
 	<DebugPanel />
 
-	<!-- keyed by song, so the old lyrics fade out the moment the song changes, together with the song info.
-	     An each, not a key block: a deck on its way out keeps its own id -->
+	<!-- keyed by song: a new song replaces the deck at once. It used to fade out,
+	     but the incoming deck has no lyrics yet, so the fade only showed the
+	     previous song over the new one - the blink on every song change.
+	     An each, not a key block: it keeps one deck per song id -->
 	{#each [server.songId] as id (id)}
-		<div class="deck" out:fade={{ duration: 500, easing: (t) => t * (2 - t) }}> 
+		<div class="deck"> 
 			<LyricDeck
 				live={id === server.songId}
 				songInfoReady={songInfoReady}

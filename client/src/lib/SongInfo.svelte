@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
+	import { asset } from '$app/paths';
 	import { server } from './connection.svelte.ts';
 	import type { Place } from '#lyrics/types';
 
@@ -14,13 +15,11 @@
 	const album = $derived(server.song?.album ?? '');
 	const cover = $derived(server.coverSrc);
 
-	// A song change uses a one-second fade: 500ms out, swap metadata,
-	// then 500ms back in. The old metadata stays mounted during the fade-out.
+	// A song change swaps the metadata at once: no fade of the previous song
+	// (it read as a blink between the old and the new title).
 	type Metadata = { title: string; artist: string; album: string };
 	let shown = $state.raw<Metadata>({ title: '', artist: '', album: '' });
-	let transition = $state<'idle' | 'out' | 'in'>('idle');
 	let initialized = false;
-	let pending: Metadata | null = null;
 	const latest = (): Metadata => ({ title, artist, album });
 
 	// A partial payload (a title that arrives a message late, say) must never blank the
@@ -35,27 +34,45 @@
 	}
 
 	// The album cover is swapped only once the picture has loaded, so the box never goes
-	// empty between songs; the old and new pictures cross-fade instead.
+	// empty between songs; the old and new pictures cross-fade instead. Until a cover has
+	// loaded the slot shows a spinner, never the browser's broken-image glyph; if it takes
+	// too long the app icon stands in.
+	const COVER_TIMEOUT_MS = 5000;
 	let displayCover = $state('');
+	let coverLoading = $state(false);
+	let coverTimeout: ReturnType<typeof setTimeout> | undefined;
 	let wantedCover = '';
 	$effect(() => {
 		const next = cover;
 		untrack(() => {
 			if (next === wantedCover) return;
 			wantedCover = next;
+			clearTimeout(coverTimeout);
 			if (!next) {
 				displayCover = '';
+				coverLoading = false;
 				return;
 			}
+			coverLoading = true;
 			const image = new Image();
 			image.onload = () => {
-				if (wantedCover === next) displayCover = next;
+				clearTimeout(coverTimeout);
+				if (wantedCover !== next) return;
+				displayCover = next;
+				coverLoading = false;
 			};
 			image.onerror = () => {
+				clearTimeout(coverTimeout);
 				if (wantedCover !== next) return;
 				failed = next;
 				displayCover = '';
+				coverLoading = false;
 			};
+			// Never wait forever: the placeholder shows after this (a late load
+			// still swaps the real cover in).
+			coverTimeout = setTimeout(() => {
+				if (wantedCover === next) coverLoading = false;
+			}, COVER_TIMEOUT_MS);
 			image.src = next;
 		});
 	});
@@ -78,6 +95,7 @@
 	onDestroy(() => {
 		clearTimeout(showTimer);
 		clearTimeout(hideTimer);
+		clearTimeout(coverTimeout);
 	});
 	$effect(() => {
 		const info = server.fetchInfo;
@@ -119,45 +137,25 @@
 			shownAt = performance.now();
 		}, SHOW_AFTER);
 	});
+	// A new song swaps the metadata at once: letting the previous title fade
+	// out while the next song already runs reads as a blink. `ready` waits one
+	// frame only, so the new text is laid out before the lyrics draw.
 	$effect(() => {
 		songId; // Re-run only when the server identifies a different song.
 		ready = false;
 		if (!initialized) {
 			initialized = true;
 			shown = untrack(latest);
-			const frame = requestAnimationFrame(() => { ready = true; });
-			return () => cancelAnimationFrame(frame);
+		} else {
+			untrack(() => commit(latest())); // read at swap time, not when the song changed
 		}
-
-		transition = 'out';
-		let finishTimer: ReturnType<typeof setTimeout>;
-		const swapTimer = setTimeout(() => {
-			commit(latest()); // read at swap time, not when the song changed
-			pending = null; // anything queued before this swap is in it already
-			transition = 'in';
-			finishTimer = setTimeout(() => { transition = 'idle'; ready = true; }, 500);
-		}, 500);
-
-		return () => {
-			clearTimeout(swapTimer);
-			clearTimeout(finishTimer);
-		};
+		const frame = requestAnimationFrame(() => { ready = true; });
+		return () => cancelAnimationFrame(frame);
 	});
 
-	// Metadata that lands mid-fade waits for the fade to finish instead of popping in
-	// half way through it. With nothing on screen yet there is nothing to pop, so it
-	// can show right away.
+	// Metadata that lands a message late fills the card in right away.
 	$effect(() => {
 		const next = latest();
-		untrack(() => {
-			if (transition === 'idle' || !shown.title) commit(next);
-			else pending = next;
-		});
-	});
-	$effect(() => {
-		if (transition !== 'idle' || !pending) return;
-		const next = pending;
-		pending = null;
 		untrack(() => commit(next));
 	});
 
@@ -192,26 +190,34 @@
 	}
 </script>
 
-<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-loading={loaderOn} aria-hidden={away && !loaderOn}>
+<div class="song-info" data-pos={place} data-away={away} data-loading={loaderOn} aria-hidden={away && !loaderOn}>
 	{#if shown.title}
 		<div class="card">
 			<div class="album-cover">
 				{#if displayCover && displayCover !== failed}
 					<!-- the next picture is already loaded when it gets here, so the two can cross-fade -->
 					{#key displayCover}
+						{@const src = displayCover}
 						<img
-							src={displayCover}
+							src={src}
 							alt=""
 							in:coverFade
 							out:coverFade
+							onload={(event) => ((event.currentTarget as HTMLElement).style.visibility = 'visible')}
 							onerror={() => {
-								failed = displayCover;
+								failed = src;
 								server.log('cover failed to load');
 							}}
 						/>
 					{/key}
+				{:else if coverLoading}
+					<span class="cover-spinner" aria-hidden="true"></span>
 				{:else}
-					<span aria-hidden="true">♪</span>
+					<span
+						class="cover-placeholder"
+						style:background-image={`url(${asset('icon.png')})`}
+						aria-hidden="true"
+					></span>
 				{/if}
 			</div>
 			<div class="song-text">
@@ -259,16 +265,6 @@
 		min-width: 0;
 		transition: opacity 0.22s ease-out, transform 0.22s ease-out;
 	}
-	.song-info[data-song-transition='out'] .card,
-	.song-info[data-song-transition='in'] .card {
-		transition-duration: 0.5s;
-	}
-	.song-info[data-song-transition='out'] .card {
-		opacity: 0;
-	}
-	.song-info[data-song-transition='in'] .card {
-		opacity: 1;
-	}
 	/* The loader takes the card's spot, so the card steps aside while it shows. */
 	.song-info[data-loading='true'] .card {
 		opacity: 0;
@@ -285,9 +281,7 @@
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.song-info,
-		.song-info[data-away='true'] .card,
-		.song-info[data-song-transition='out'] .card,
-		.song-info[data-song-transition='in'] .card {
+		.song-info[data-away='true'] .card {
 			transition: none;
 		}
 	}
@@ -323,6 +317,26 @@
 		width: 100%;
 		height: 100%;
 		object-fit: cover;
+		/* a late or failed fetch must never paint a half-loaded image or the
+		   browser's broken-image glyph: only show it once it really loaded */
+		visibility: hidden;
+	}
+	.cover-spinner {
+		width: calc(var(--dock-h) * 0.55);
+		height: calc(var(--dock-h) * 0.55);
+		border-radius: 50%;
+		border: 1.5px solid color-mix(in srgb, var(--ink) 22%, transparent);
+		border-top-color: var(--ink);
+		animation: spin 0.9s linear infinite;
+	}
+	/* the app icon stands in for a cover that is missing or took too long; a
+	   background image never paints a broken-image glyph if the asset is gone */
+	.cover-placeholder {
+		width: 68%;
+		height: 68%;
+		background-position: center;
+		background-repeat: no-repeat;
+		background-size: contain;
 	}
 	.song-text {
 		min-width: 0;
@@ -429,7 +443,8 @@
 		.lyrics-loader[data-visible='true'] {
 			transition: none;
 		}
-		.loader-cover {
+		.loader-cover,
+		.cover-spinner {
 			animation: none;
 		}
 	}
