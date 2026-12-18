@@ -110,13 +110,17 @@ jobs:
 
         Get-ChildItem dist -File | Select-Object Name, Length | Format-Table -AutoSize
 
-    # Run the exe from an empty folder (no lyric-client next to it) to prove the
-    # client is embedded and that the URLs Floating Lyrics depends on work.
+    # Run the exe from a folder that also holds a stale client copy: the client
+    # embedded in the exe must win, and the URLs Floating Lyrics depends on
+    # must work.
     - name: Smoke test
       run: |
         $dir = "smoke"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         Copy-Item dist/floating-lyrics-server.exe $dir
+        # A leftover client folder on disk must never shadow the embedded one.
+        New-Item -ItemType Directory -Force -Path "$dir/lyric-client/lyrics" | Out-Null
+        Set-Content -Path "$dir/lyric-client/lyrics/index.html" -Value "STALE-CLIENT"
         $p = Start-Process -FilePath "$dir/floating-lyrics-server.exe" -WorkingDirectory $dir -PassThru `
           -RedirectStandardOutput "smoke.out" -RedirectStandardError "smoke.err"
         $ok = $false
@@ -125,14 +129,14 @@ jobs:
             Start-Sleep -Seconds 1
             try {
               $r = Invoke-WebRequest "http://127.0.0.1:1312/lyrics/" -UseBasicParsing -TimeoutSec 3
-              if ($r.StatusCode -eq 200 -and $r.Content -match '_app/') { $ok = $true }
+              if ($r.StatusCode -eq 200 -and $r.Content -match '_app/' -and $r.Content -notmatch 'STALE-CLIENT') { $ok = $true }
             } catch {}
           }
           if (-not $ok) {
             Get-Content smoke.out, smoke.err -ErrorAction SilentlyContinue
-            throw "Server did not serve the embedded client at /lyrics/"
+            throw "Server did not serve its embedded client at /lyrics/"
           }
-          Write-Host "GET /lyrics/ -> 200 with embedded client"
+          Write-Host "GET /lyrics/ -> 200 with embedded client (stale disk copy ignored)"
         } finally {
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         }

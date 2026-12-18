@@ -213,7 +213,8 @@ pub struct SessionSnapshot {
     pub has_thumbnail: bool,
     pub thumbnail_aspect_ratio: Option<f64>,
     /// The session says it plays, but its timeline has not moved for
-    /// [`STALE_PLAYING_MS`] (see [`effective_status`]).
+    /// [`STALE_PLAYING_MS`]: only a tie-break hint, never a reason to treat it
+    /// as paused (some players update their timeline rarely).
     pub timeline_stale: bool,
 }
 
@@ -247,7 +248,8 @@ pub const MIN_MUSIC_DURATION_SECONDS: f64 = 30.0;
 pub const MAX_MUSIC_DURATION_SECONDS: f64 = 3600.0;
 pub const MAX_SQUARE_ASPECT_RATIO: f64 = 1.4;
 /// A session that claims to play but has not moved its timeline for this long
-/// is stale: the player was paused elsewhere without updating its state.
+/// is probably not the one being heard (a player paused elsewhere can keep its
+/// old "playing" state). Used only to break ties between playing sessions.
 pub const STALE_PLAYING_MS: i64 = 5000;
 
 pub fn is_browser_session(source_app_lower: &str) -> bool {
@@ -323,7 +325,7 @@ pub fn rank_session(snapshot: &SessionSnapshot) -> Option<i32> {
     if !has_track_identity(&snapshot.title, &snapshot.artist) {
         return None;
     }
-    Some(match effective_status(snapshot) {
+    Some(match snapshot.playback_status {
         PlaybackStatus::Playing => PLAYING_SESSION_RANK,
         PlaybackStatus::Changing => CHANGING_SESSION_RANK,
         PlaybackStatus::Paused => PAUSED_SESSION_RANK,
@@ -331,21 +333,6 @@ pub fn rank_session(snapshot: &SessionSnapshot) -> Option<i32> {
         PlaybackStatus::Opened => OPENED_SESSION_RANK,
         _ => UNKNOWN_SESSION_RANK,
     })
-}
-
-/// The status used for ranking and activity decisions.
-///
-/// Two players can both say they are playing while only one is (a window paused
-/// by the other keeps its old "playing" state and a frozen timeline). Counting
-/// such a session as playing makes the winner alternate between them, which
-/// changes the song id and re-enters the overlay's lyrics every few seconds, so
-/// a playing session whose timeline went stale counts as paused.
-pub fn effective_status(snapshot: &SessionSnapshot) -> PlaybackStatus {
-    if snapshot.playback_status == PlaybackStatus::Playing && snapshot.timeline_stale {
-        PlaybackStatus::Paused
-    } else {
-        snapshot.playback_status
-    }
 }
 
 /// `Playing`, or `Changing` (the brief state while a player switches tracks).
@@ -365,17 +352,27 @@ pub fn select_best_session(snapshots: &[SessionSnapshot]) -> Option<usize> {
     for (index, snapshot) in snapshots.iter().enumerate() {
         if let Some(rank) = rank_session(snapshot) {
             match best {
-                Some((_, best_rank)) if rank <= best_rank => {}
-                _ => best = Some((index, rank)),
+                Some((best_index, best_rank)) => {
+                    // Same rank: prefer the session whose timeline advances; a
+                    // background player can keep claiming "playing" while frozen.
+                    let better = rank > best_rank
+                        || (rank == best_rank
+                            && snapshots[best_index].timeline_stale
+                            && !snapshot.timeline_stale);
+                    if better {
+                        best = Some((index, rank));
+                    }
+                }
+                None => best = Some((index, rank)),
             }
         }
     }
     let (best_index, _) = best?;
     if BLOCK_IDLE_SESSIONS_WHILE_ANOTHER_PLAYS
-        && !is_active_status(effective_status(&snapshots[best_index]))
+        && !is_active_status(snapshots[best_index].playback_status)
         && snapshots
             .iter()
-            .any(|snapshot| is_active_status(effective_status(snapshot)))
+            .any(|snapshot| is_active_status(snapshot.playback_status))
     {
         return None;
     }
@@ -417,22 +414,32 @@ pub fn prefer_previous_session(
     else {
         return best;
     };
-    let previous_active = is_active_status(effective_status(&snapshots[index]));
+    let chosen = &snapshots[index];
+    let chosen_active = is_active_status(chosen.playback_status);
     let another_active = snapshots
         .iter()
-        .any(|snapshot| is_active_status(effective_status(snapshot)));
+        .any(|snapshot| is_active_status(snapshot.playback_status));
+    // Only a session whose timeline really advances may take over: another
+    // player that merely claims "playing" while frozen must not steal it.
+    let another_fresh_active = snapshots.iter().enumerate().any(|(other_index, snapshot)| {
+        other_index != index
+            && is_active_status(snapshot.playback_status)
+            && !snapshot.timeline_stale
+    });
     match best {
         // A different session won: keep the old one while it still plays (or
         // when nothing plays at all, so the last song stays on screen).
         Some(best_index) if best_index != index => {
-            if previous_active || !another_active {
+            let keep = !another_active
+                || (chosen_active && !(chosen.timeline_stale && another_fresh_active));
+            if keep {
                 Some(index)
             } else {
                 best
             }
         }
         // Nothing won: keep the old one through a momentary gap.
-        None if previous_active || !another_active => Some(index),
+        None if chosen_active || !another_active => Some(index),
         other => other,
     }
 }
@@ -748,15 +755,20 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_playing_session_ranks_below_a_real_one() {
-        // A window paused by another player keeps saying "playing", but its
-        // timeline is frozen: it must not compete with the real player.
+    fn a_stale_playing_session_loses_a_tie_to_a_real_one() {
+        // Two players both claim to play; only one advances its timeline. The
+        // stale one still counts as playing (never hide a playing song), it
+        // just does not win the tie.
         let mut stale = snapshot("chrome.exe");
         stale.timeline_stale = true;
         let fresh = with_status("Spotify.exe", PlaybackStatus::Playing);
-        assert_eq!(rank_session(&stale), Some(PAUSED_SESSION_RANK));
+        assert_eq!(rank_session(&stale), Some(PLAYING_SESSION_RANK));
         assert_eq!(select_best_session(&[stale.clone(), fresh.clone()]), Some(1));
-        assert_eq!(select_best_session(&[fresh, stale]), Some(0));
+        assert_eq!(select_best_session(&[fresh.clone(), stale.clone()]), Some(0));
+        assert_eq!(
+            prefer_previous_session(&[stale.clone(), fresh], Some(1), Some(&stale)),
+            Some(1)
+        );
     }
 
     #[test]

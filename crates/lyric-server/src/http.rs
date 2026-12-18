@@ -18,6 +18,7 @@ use crate::ws::ws_handler;
 pub fn router(state: Arc<AppState>) -> Router {
     let inner = Router::<Arc<AppState>>::new()
         .route("/api/v1/song", get(api_song))
+        .route("/api/v1/health", get(api_health))
         // Fetch, candidates, translation exclusions and the image proxy are
         // shared with yt-share-server (crates/lyrics-api).
         .merge(lyrics_api::routes::<Arc<AppState>>())
@@ -117,6 +118,20 @@ async fn api_song(State(state): State<Arc<AppState>>, _uri: Uri) -> Response {
     }
 }
 
+/// Identity of the running server. The Floating Lyrics wrapper uses the pid
+/// to check that the process answering on the port is the executable it
+/// installed (and not a leftover from an older run).
+async fn api_health() -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "name": env!("CARGO_PKG_NAME"),
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+        }),
+    )
+}
+
 async fn lyrics_page(
     State(state): State<Arc<AppState>>,
     _method: Method,
@@ -173,11 +188,16 @@ async fn fallback(
     if uri.path().starts_with("/api") {
         return not_found();
     }
-    // A client folder on disk (PUBLIC_DIR) wins; otherwise use the copy
-    // embedded in the executable.
-    let response = serve_static(&state.config.public_dir, &method, &uri, &headers).await;
-    if response.status() == StatusCode::NOT_FOUND && uri.path().starts_with("/lyrics/") {
-        return serve_embedded(&method, &uri, &headers);
+    // The client embedded in this executable is always a fresh build of the
+    // client that shipped with it. A client folder on disk (a leftover of an
+    // older release, or a hand-extracted copy) must never shadow it - that is
+    // how the same server ended up serving two different UIs. Disk files still
+    // serve the legacy page and any other asset under public_dir.
+    if uri.path().starts_with("/lyrics/") {
+        let embedded = serve_embedded(&method, &uri, &headers);
+        if embedded.status() != StatusCode::NOT_FOUND {
+            return embedded;
+        }
     }
-    response
+    serve_static(&state.config.public_dir, &method, &uri, &headers).await
 }

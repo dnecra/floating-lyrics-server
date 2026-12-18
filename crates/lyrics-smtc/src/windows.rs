@@ -30,9 +30,9 @@ use windows::Media::MediaPlaybackType as WinMediaPlaybackType;
 use windows::Storage::Streams::{DataReader, IInputStream, IRandomAccessStreamReference};
 
 use crate::{
-    cover_aspect_ratio, detect_mime, effective_status, is_browser_session, is_music_eligible_session,
-    now_ms, prefer_previous_session, select_best_session, MediaPlaybackType, MediaSource,
-    PlaybackStatus, SessionSnapshot, SmtcPayload, STALE_PLAYING_MS,
+    cover_aspect_ratio, detect_mime, is_browser_session, is_music_eligible_session, now_ms,
+    prefer_previous_session, select_best_session, MediaPlaybackType, MediaSource, PlaybackStatus,
+    SessionSnapshot, SmtcPayload, STALE_PLAYING_MS,
 };
 
 // ---------------------------------------------------------------------------
@@ -545,7 +545,7 @@ fn poll_once(
     let source_app = snapshot.source_app.trim().to_string();
     let video_id = stable_video_id(&title, &artist, &album, &source_app);
 
-    let is_paused = effective_status(snapshot) != PlaybackStatus::Playing;
+    let is_paused = captured.playback_status != PlaybackStatus::Playing;
     let delay = if is_paused {
         IDLE_POLL_INTERVAL
     } else {
