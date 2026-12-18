@@ -18,8 +18,12 @@
 	// hydration matches the prerendered page.
 	let embedded = $state(false);
 	// The wrapper holds Alt+Shift+F to hand the mouse back; while held it also
-	// asks the page to force the lyric controls open.
-	let holdControls = $state(false);
+	// asks the page to force the lyric controls open (see the hook in onMount).
+	// Two independent sources, so neither a missed keyup nor a stale wrapper
+	// event can leave the controls stuck open or shut.
+	let holdFromWrapper = $state(false);
+	let holdFromKeys = $state(false);
+	const holdControls = $derived(holdFromWrapper || holdFromKeys);
 
 	onMount(() => {
 		embedded = isTauriWebview();
@@ -42,7 +46,12 @@
 		consoleWindow.toggleLyrics = toggleLyrics;
 		// Switches to the next alternative lyrics version (same as the control bar button).
 		consoleWindow.nextLyricsCandidate = () => server.nextCandidate();
-		consoleWindow.__floatingLyricsHold = (held) => (holdControls = held);
+		consoleWindow.__floatingLyricsHold = (held) => {
+			holdFromWrapper = held;
+			// The wrapper polls the real key state, so its release is
+			// authoritative: drop the page's own hold with it.
+			if (!held) holdFromKeys = false;
+		};
 
 		// DevTools visual controls. These are runtime-only and do not touch saved settings.
 		const root = document.documentElement;
@@ -67,7 +76,8 @@
 
 		// Alt+Shift+F is the wrapper's "hand the mouse back" hold: keep the
 		// controls open while it is held. The wrapper polls the same combo (it
-		// also breaks click-through) and mirrors it through the hook above.
+		// also breaks click-through) and mirrors it through the hook above;
+		// these listeners cover the page running on its own.
 		const pressed = new Set<string>();
 		const holdCombo = () =>
 			pressed.has('KeyF') &&
@@ -77,26 +87,40 @@
 			!pressed.has('ControlRight') &&
 			!pressed.has('MetaLeft') &&
 			!pressed.has('MetaRight');
+		// The event's own modifier state is authoritative: Alt combos can
+		// swallow a keyup, and a stale entry would keep the hold on forever.
+		const track = (event: KeyboardEvent, down: boolean) => {
+			if (down) pressed.add(event.code);
+			else pressed.delete(event.code);
+			if (!event.altKey) { pressed.delete('AltLeft'); pressed.delete('AltRight'); }
+			if (!event.shiftKey) { pressed.delete('ShiftLeft'); pressed.delete('ShiftRight'); }
+			if (!event.ctrlKey) { pressed.delete('ControlLeft'); pressed.delete('ControlRight'); }
+			if (!event.metaKey) { pressed.delete('MetaLeft'); pressed.delete('MetaRight'); }
+		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			pressed.add(event.code);
+			track(event, true);
 			const editable =
 				event.target instanceof Element &&
 				!!event.target.closest('input, textarea, select, [contenteditable="true"]');
 			if (editable || !holdCombo()) return;
 			event.preventDefault();
-			holdControls = true;
+			holdFromKeys = true;
 		};
 		const onKeyUp = (event: KeyboardEvent) => {
-			pressed.delete(event.code);
-			if (!holdCombo()) holdControls = false;
+			track(event, false);
+			if (!holdCombo()) holdFromKeys = false;
 		};
-		const onWindowBlur = () => {
+		const clearHold = () => {
 			pressed.clear();
-			holdControls = false;
+			holdFromKeys = false;
+		};
+		const onVisibilityChange = () => {
+			if (document.hidden) clearHold();
 		};
 		document.addEventListener('keydown', onKeyDown, true);
 		document.addEventListener('keyup', onKeyUp, true);
-		window.addEventListener('blur', onWindowBlur);
+		document.addEventListener('visibilitychange', onVisibilityChange);
+		window.addEventListener('blur', clearHold);
 
 		const disconnectServer = server.connect();
 		// A server that neither answers nor refuses must not leave the page hidden for good.
@@ -118,10 +142,12 @@
 			if (consoleWindow.toggleLyrics === toggleLyrics) delete consoleWindow.toggleLyrics;
 			delete consoleWindow.nextLyricsCandidate;
 			delete consoleWindow.__floatingLyricsHold;
-			holdControls = false;
+			holdFromWrapper = false;
+			holdFromKeys = false;
 			document.removeEventListener('keydown', onKeyDown, true);
 			document.removeEventListener('keyup', onKeyUp, true);
-			window.removeEventListener('blur', onWindowBlur);
+			document.removeEventListener('visibilitychange', onVisibilityChange);
+			window.removeEventListener('blur', clearHold);
 			if (consoleVisuals.toggleBlur === toggleBlur) delete consoleVisuals.toggleBlur;
 			if (consoleVisuals.toggleFancy === toggleFancy) delete consoleVisuals.toggleFancy;
 			root.classList.remove('dev-no-blur', 'dev-no-fancy');
