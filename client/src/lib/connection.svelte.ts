@@ -108,6 +108,11 @@ class LyricsConnection {
 		return this.#sync.nextCandidate();
 	}
 
+	/** The wrapper started a candidate switch (tray action): show the loader. */
+	markCandidatePending(pending: boolean): void {
+		this.#sync.markCandidatePending(pending);
+	}
+
 	log(text: string): void {
 		const time = new Date().toLocaleTimeString('en-GB');
 		this.debug.log = [`${time} ${text}`, ...this.debug.log].slice(0, 30);

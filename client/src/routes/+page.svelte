@@ -40,12 +40,17 @@
 			toggleLyrics?: () => void;
 			nextLyricsCandidate?: () => Promise<void>;
 			__floatingLyricsHold?: (held: boolean) => void;
+			__floatingLyricsCandidatePending?: (pending: boolean) => void;
 		};
 		consoleWindow.hideLyrics = hideLyrics;
 		consoleWindow.showLyrics = showLyrics;
 		consoleWindow.toggleLyrics = toggleLyrics;
 		// Switches to the next alternative lyrics version (same as the control bar button).
 		consoleWindow.nextLyricsCandidate = () => server.nextCandidate();
+		// The wrapper's tray action changes the candidate itself: it marks the
+		// switch here so the song-info loader shows, like for a page-side one.
+		consoleWindow.__floatingLyricsCandidatePending = (pending) =>
+			server.markCandidatePending(pending);
 		consoleWindow.__floatingLyricsHold = (held) => {
 			holdFromWrapper = held;
 			// The wrapper polls the real key state, so its release is
@@ -141,6 +146,7 @@
 			if (consoleWindow.showLyrics === showLyrics) delete consoleWindow.showLyrics;
 			if (consoleWindow.toggleLyrics === toggleLyrics) delete consoleWindow.toggleLyrics;
 			delete consoleWindow.nextLyricsCandidate;
+			delete consoleWindow.__floatingLyricsCandidatePending;
 			delete consoleWindow.__floatingLyricsHold;
 			holdFromWrapper = false;
 			holdFromKeys = false;

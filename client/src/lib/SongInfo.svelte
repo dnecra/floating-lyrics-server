@@ -192,7 +192,7 @@
 	}
 </script>
 
-<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-loading={loaderOn} aria-hidden={away}>
+<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-loading={loaderOn} aria-hidden={away && !loaderOn}>
 	{#if shown.title}
 		<div class="card">
 			<div class="album-cover">
@@ -274,7 +274,9 @@
 		opacity: 0;
 		transform: translateY(-8px);
 	}
-	.song-info[data-away='true'] {
+	/* The control bar takes this spot: only the card steps aside. The loader is
+	   transient status and must stay visible while a lyric change is running. */
+	.song-info[data-away='true'] .card {
 		opacity: 0;
 		transform: translateY(-8px);
 		visibility: hidden;
@@ -283,7 +285,7 @@
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.song-info,
-		.song-info[data-away='true'],
+		.song-info[data-away='true'] .card,
 		.song-info[data-song-transition='out'] .card,
 		.song-info[data-song-transition='in'] .card {
 			transition: none;

@@ -215,6 +215,15 @@ export class LyricsSync {
 		this.fetchInfo = { ...this.fetchInfo, ...patch, revision: this.fetchInfo.revision + 1 };
 	}
 
+	/**
+	 * Marks a candidate switch that was started outside the page (the wrapper's
+	 * tray action): the song-info loader shows for it exactly like for a
+	 * switch started here.
+	 */
+	markCandidatePending(pending: boolean): void {
+		this.#setFetchInfo({ candidatePending: pending });
+	}
+
 	// ------------------------------------------------------------------
 	// Lyrics
 	// ------------------------------------------------------------------
