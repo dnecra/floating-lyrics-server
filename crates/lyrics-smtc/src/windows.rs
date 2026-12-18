@@ -31,8 +31,8 @@ use windows::Storage::Streams::{DataReader, IInputStream, IRandomAccessStreamRef
 
 use crate::{
     cover_aspect_ratio, detect_mime, is_browser_session, is_music_eligible_session, now_ms,
-    select_best_session, MediaPlaybackType, MediaSource, PlaybackStatus, SessionSnapshot,
-    SmtcPayload,
+    prefer_previous_session, select_best_session, MediaPlaybackType, MediaSource, PlaybackStatus,
+    SessionSnapshot, SmtcPayload,
 };
 
 // ---------------------------------------------------------------------------
@@ -44,6 +44,9 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 const MANAGER_TIMEOUT: Duration = Duration::from_millis(5000);
 const MANAGER_POLL_STEP: Duration = Duration::from_millis(100);
 const ERROR_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How long the last payload is repeated when a session cannot be read for a
+/// poll or two, instead of reporting that no media session exists.
+const SESSION_GRACE: Duration = Duration::from_secs(2);
 
 /// The C# helper keeps an unbounded `CoverCache`; a small LRU is enough here.
 const COVER_CACHE_CAPACITY: usize = 64;
@@ -191,6 +194,11 @@ pub struct WindowsMediaSource {
     next_wake: Option<Instant>,
     cover_cache: BoundedCache<String, String>,
     image_cache: BoundedCache<[u8; 20], String>,
+    /// The session chosen on the previous poll: kept while it is still active
+    /// so two players claiming playback cannot make the output alternate.
+    previous: Option<SessionSnapshot>,
+    /// Last payload that carried a session, replayed across a momentary gap.
+    last_payload: Option<(Value, Instant)>,
 }
 
 impl WindowsMediaSource {
@@ -205,6 +213,8 @@ impl WindowsMediaSource {
             next_wake: None,
             cover_cache: BoundedCache::new(COVER_CACHE_CAPACITY),
             image_cache: BoundedCache::new(IMAGE_CACHE_CAPACITY),
+            previous: None,
+            last_payload: None,
         }
     }
 
@@ -349,11 +359,34 @@ impl MediaSource for WindowsMediaSource {
             .expect("manager was just acquired")
             .clone();
         self.subscribe_manager(&manager);
-        match poll_once(&manager, &mut self.cover_cache, &mut self.image_cache) {
+        match poll_once(
+            &manager,
+            self.previous.as_ref(),
+            &mut self.cover_cache,
+            &mut self.image_cache,
+        ) {
             Ok(outcome) => {
+                if let Some(selected) = outcome.selected.clone() {
+                    self.previous = Some(selected);
+                }
                 self.attach_observed_session(outcome.observed.as_ref());
                 self.next_wake = Some(Instant::now() + outcome.delay);
-                Some(outcome.payload.to_value())
+                let payload = outcome.payload.to_value();
+                if outcome.payload.has_session {
+                    self.last_payload = Some((payload.clone(), Instant::now()));
+                    return Some(payload);
+                }
+                // A session that vanished for one poll (two players fighting
+                // over the OS "current session", or a track change) must not
+                // read as "playback stopped": repeat the last known payload
+                // for a moment instead.
+                if let Some((last, at)) = &self.last_payload {
+                    if at.elapsed() < SESSION_GRACE {
+                        return Some(last.clone());
+                    }
+                    self.last_payload = None;
+                }
+                Some(payload)
             }
             Err(message) => {
                 self.next_wake = Some(Instant::now() + IDLE_POLL_INTERVAL);
@@ -419,10 +452,13 @@ struct PollOutcome {
     payload: SmtcPayload,
     delay: Duration,
     observed: Option<GlobalSystemMediaTransportControlsSession>,
+    /// Identity of the session the payload came from, carried to the next poll.
+    selected: Option<SessionSnapshot>,
 }
 
 fn poll_once(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
+    previous: Option<&SessionSnapshot>,
     cover_cache: &mut BoundedCache<String, String>,
     image_cache: &mut BoundedCache<[u8; 20], String>,
 ) -> Result<PollOutcome, String> {
@@ -459,6 +495,7 @@ fn poll_once(
             payload: SmtcPayload::no_session("no_sessions", now_ms()),
             delay: IDLE_POLL_INTERVAL,
             observed: None,
+            selected: None,
         });
     }
 
@@ -480,7 +517,8 @@ fn poll_once(
         captures.push(captured);
     }
 
-    let Some(best_index) = select_best_session(&snapshots) else {
+    let best = prefer_previous_session(&snapshots, select_best_session(&snapshots), previous);
+    let Some(best_index) = best else {
         let reason = if saw_playing_session {
             if saw_music_typed_session {
                 "blocked_music_candidate"
@@ -494,6 +532,7 @@ fn poll_once(
             payload: SmtcPayload::no_session(reason, now_ms()),
             delay: IDLE_POLL_INTERVAL,
             observed: None,
+            selected: None,
         });
     };
 
@@ -558,6 +597,7 @@ fn poll_once(
         payload,
         delay,
         observed: Some(captured.session.clone()),
+        selected: Some(snapshot.clone()),
     })
 }
 

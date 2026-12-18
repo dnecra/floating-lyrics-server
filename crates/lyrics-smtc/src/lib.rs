@@ -361,6 +361,61 @@ pub fn select_best_session(snapshots: &[SessionSnapshot]) -> Option<usize> {
     Some(best_index)
 }
 
+impl SessionSnapshot {
+    /// True when both snapshots describe the same player showing the same
+    /// track. The OS can hand out a fresh session object for the same player,
+    /// so COM identity is not stable enough to carry a choice across polls.
+    pub fn same_session_as(&self, other: &SessionSnapshot) -> bool {
+        self.source_app == other.source_app
+            && self.title == other.title
+            && self.artist == other.artist
+    }
+}
+
+/// Hysteresis on top of [`select_best_session`]: keeps the previously chosen
+/// session while it is still listed and active.
+///
+/// Several players can claim to be playing at once (a background browser tab
+/// keeps its stale "playing" state, or two windows of one app both show a
+/// session). The OS "current session" then alternates between them, and with
+/// each one carrying its own song id the overlay would reload its lyrics every
+/// few seconds. Sticking to the previous choice makes the output stable; a real
+/// switch still happens at once, because the player being left turns inactive
+/// while the new one is active.
+pub fn prefer_previous_session(
+    snapshots: &[SessionSnapshot],
+    best: Option<usize>,
+    previous: Option<&SessionSnapshot>,
+) -> Option<usize> {
+    let Some(previous) = previous else {
+        return best;
+    };
+    let Some(index) = snapshots
+        .iter()
+        .position(|snapshot| snapshot.same_session_as(previous))
+    else {
+        return best;
+    };
+    let previous_active = is_active_status(snapshots[index].playback_status);
+    let another_active = snapshots
+        .iter()
+        .any(|snapshot| is_active_status(snapshot.playback_status));
+    match best {
+        // A different session won: keep the old one while it still plays (or
+        // when nothing plays at all, so the last song stays on screen).
+        Some(best_index) if best_index != index => {
+            if previous_active || !another_active {
+                Some(index)
+            } else {
+                best
+            }
+        }
+        // Nothing won: keep the old one through a momentary gap.
+        None if previous_active || !another_active => Some(index),
+        other => other,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Artwork helpers (pure ports of the C# image sniffing)
 // ---------------------------------------------------------------------------
@@ -628,6 +683,46 @@ mod tests {
         let b = snapshot("chrome.exe");
         assert_eq!(select_best_session(&[a.clone(), b.clone()]), Some(0));
         assert_eq!(select_best_session(&[b, a]), Some(0));
+    }
+
+    #[test]
+    fn the_previous_playing_session_is_kept_when_another_ties() {
+        // Two players both claim to play: the OS order (and its "current"
+        // session) may change every poll, the choice must not.
+        let a = snapshot("Spotify.exe");
+        let b = snapshot("chrome.exe");
+        let snapshots = [a.clone(), b.clone()];
+        assert_eq!(prefer_previous_session(&snapshots, Some(0), Some(&b)), Some(1));
+        assert_eq!(prefer_previous_session(&snapshots, Some(1), Some(&a)), Some(0));
+    }
+
+    #[test]
+    fn a_previous_paused_session_steps_aside_for_a_playing_one() {
+        let paused = with_status("Spotify.exe", PlaybackStatus::Paused);
+        let playing = with_status("chrome.exe", PlaybackStatus::Playing);
+        let snapshots = [paused.clone(), playing];
+        assert_eq!(prefer_previous_session(&snapshots, Some(1), Some(&paused)), Some(1));
+    }
+
+    #[test]
+    fn the_last_session_is_kept_when_nothing_plays() {
+        let paused = with_status("Spotify.exe", PlaybackStatus::Paused);
+        let stopped = with_status("chrome.exe", PlaybackStatus::Stopped);
+        let snapshots = [stopped.clone(), paused.clone()];
+        assert_eq!(prefer_previous_session(&snapshots, Some(1), Some(&stopped)), Some(0));
+        assert_eq!(prefer_previous_session(&snapshots, Some(0), Some(&paused)), Some(1));
+    }
+
+    #[test]
+    fn a_playing_session_survives_a_poll_it_cannot_be_ranked() {
+        // Browser session whose artwork could not be read this poll: the
+        // selection is blocked, but the session must not be dropped.
+        let mut browser = snapshot("chrome.exe");
+        browser.has_thumbnail = false;
+        let paused = with_status("Spotify.exe", PlaybackStatus::Paused);
+        let snapshots = [browser.clone(), paused];
+        assert_eq!(select_best_session(&snapshots), None);
+        assert_eq!(prefer_previous_session(&snapshots, None, Some(&browser)), Some(0));
     }
 
     #[test]
