@@ -256,6 +256,13 @@ impl SongState {
             }
             return messages;
         }
+        // A session the source itself flagged as non-music (a video playing in
+        // a browser, a podcast page, ...) must never reach a client. The old
+        // web page hid it; doing it here keeps every front end quiet, and the
+        // following no-session poll still reports the pause.
+        if matches!(object.get("isMusicEligible"), Some(Value::Bool(false))) {
+            return messages;
+        }
         let mut input = object.clone();
         input.insert("serverReceivedAtMs".into(), js::js_number_to_json(now_ms as f64));
         let Some(song_data) = normalize_song_data(&Value::Object(input)) else {
@@ -428,6 +435,19 @@ mod tests {
         let mut state = SongState::default();
         let messages = state.on_payload(&json!({"error": "boom"}), 1000);
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn non_music_sessions_are_ignored() {
+        let mut state = SongState::default();
+        let mut session = payload(30.0, false);
+        session["isMusicEligible"] = json!(false);
+        let messages = state.on_payload(&session, 1000);
+        assert!(messages.is_empty());
+        assert!(state.latest.is_none());
+        // A following no-session poll still reaches clients as a pause.
+        let no_session = json!({"hasSession": false, "isMusicEligible": false});
+        assert!(state.on_payload(&no_session, 2000).is_empty());
     }
 
     #[test]

@@ -126,6 +126,11 @@ export class LyricsSync {
 	applySong(data: unknown): void {
 		if (!data || typeof data !== 'object') return;
 		const next = data as SongData;
+		// A non-music media session (a video in a browser, a podcast page, ...)
+		// must not drive the overlay. The server already filters these; an
+		// older server may still push them, so keep the guard the old lyrics
+		// page had.
+		if (next.isMusicEligible === false) return;
 		const videoId = typeof next.videoId === 'string' ? next.videoId.trim() : '';
 		if (!videoId) {
 			// Playback updates without a song only carry pause state.

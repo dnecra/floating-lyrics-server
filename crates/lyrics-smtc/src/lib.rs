@@ -241,12 +241,17 @@ pub const UNKNOWN_SESSION_RANK: i32 = 50;
 pub const BLOCK_IDLE_SESSIONS_WHILE_ANOTHER_PLAYS: bool = true;
 
 pub const BROWSER_APP_HINTS: &[&str] = &[
-    "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "iexplore", "browser",
+    "chrome", "edge", "chromium", "firefox", "opera", "brave", "vivaldi", "iexplore", "browser",
+    "yandex", "waterfox", "librewolf", "floorp", "thorium", "duckduckgo",
 ];
 
 pub const MIN_MUSIC_DURATION_SECONDS: f64 = 30.0;
 pub const MAX_MUSIC_DURATION_SECONDS: f64 = 3600.0;
 pub const MAX_SQUARE_ASPECT_RATIO: f64 = 1.4;
+/// Album art is square: artwork within this much of 1:1 is unmistakably a
+/// cover. Wider or taller artwork is common for videos (4:3 stills, 9:16
+/// Shorts), so a browser session must also carry album-layer metadata then.
+pub const CLEARLY_SQUARE_TOLERANCE: f64 = 0.1;
 /// A session that claims to play but has not moved its timeline for this long
 /// is probably not the one being heard (a player paused elsewhere can keep its
 /// old "playing" state). Used only to break ties between playing sessions.
@@ -262,14 +267,29 @@ pub fn has_track_identity(title: &str, artist: &str) -> bool {
     !title.trim().is_empty() && !artist.trim().is_empty()
 }
 
+/// Album-level metadata: the fields a music player fills from a tagged file
+/// and a video page never sets.
+pub fn has_album_layer_metadata(snapshot: &SessionSnapshot) -> bool {
+    !snapshot.album.trim().is_empty()
+        || !snapshot.album_artist.trim().is_empty()
+        || snapshot.album_track_count > 0
+}
+
+/// Artwork close enough to 1:1 to be a cover on its own.
+pub fn is_clearly_square_artwork(ratio: f64) -> bool {
+    (ratio - 1.0).abs() <= CLEARLY_SQUARE_TOLERANCE
+}
+
+/// Plausible cover shape: neither a 16:9 video still nor a 9:16 Short.
+pub fn is_square_ish_artwork(ratio: f64) -> bool {
+    (1.0 / MAX_SQUARE_ASPECT_RATIO..=MAX_SQUARE_ASPECT_RATIO).contains(&ratio)
+}
+
 pub fn is_likely_video_metadata(snapshot: &SessionSnapshot) -> bool {
     if snapshot.title.trim().is_empty() || snapshot.artist.trim().is_empty() {
         return false;
     }
-    let has_album = !snapshot.album.trim().is_empty();
-    let has_album_artist = !snapshot.album_artist.trim().is_empty();
-    let has_track_count = snapshot.album_track_count > 0;
-    !has_album && !has_album_artist && !has_track_count
+    !has_album_layer_metadata(snapshot)
 }
 
 pub fn passes_browser_music_heuristics(snapshot: &SessionSnapshot) -> bool {
@@ -277,17 +297,25 @@ pub fn passes_browser_music_heuristics(snapshot: &SessionSnapshot) -> bool {
         return false;
     }
     let duration = snapshot.duration_seconds;
-    if duration > 0.0 {
-        if duration < MIN_MUSIC_DURATION_SECONDS || duration > MAX_MUSIC_DURATION_SECONDS {
-            return false;
-        }
+    if duration > 0.0
+        && !(MIN_MUSIC_DURATION_SECONDS..=MAX_MUSIC_DURATION_SECONDS).contains(&duration)
+    {
+        return false;
     }
     if !snapshot.has_thumbnail {
         return false;
     }
-    match snapshot.thumbnail_aspect_ratio {
-        Some(ratio) if ratio <= MAX_SQUARE_ASPECT_RATIO => {}
+    let ratio = match snapshot.thumbnail_aspect_ratio {
+        Some(ratio) if is_square_ish_artwork(ratio) => ratio,
         _ => return false,
+    };
+    // Browsers play everything, and Chrome reports Music for YouTube videos
+    // too, so the artwork is the main discriminator: album art is square,
+    // video stills are not. Only clearly square artwork is trusted on its
+    // own; anything else also needs album-layer metadata, which video pages
+    // do not provide.
+    if !is_clearly_square_artwork(ratio) && !has_album_layer_metadata(snapshot) {
+        return false;
     }
     true
 }
@@ -300,6 +328,14 @@ pub fn is_music_eligible_session(snapshot: &SessionSnapshot) -> bool {
     }
     if matches!(session_type, Some(MediaPlaybackType::Video) | Some(MediaPlaybackType::Image)) {
         return false;
+    }
+    // Video-shaped artwork is never album art. Reject it for every source, so
+    // a video session from an app that (mis)labels itself Music - a browser
+    // PWA, an unrecognised Chromium fork - cannot slip through on its type.
+    if let Some(ratio) = snapshot.thumbnail_aspect_ratio {
+        if !is_square_ish_artwork(ratio) {
+            return false;
+        }
     }
     let has_music_type = media_type == Some(MediaPlaybackType::Music)
         || session_type == Some(MediaPlaybackType::Music);
@@ -390,6 +426,26 @@ impl SessionSnapshot {
     }
 }
 
+/// Facts that rule a session out for good, as opposed to transient read
+/// failures (artwork not loaded yet, empty artist mid track-change) that
+/// hysteresis is meant to bridge.
+pub fn is_definitely_not_music(snapshot: &SessionSnapshot) -> bool {
+    let explicit_video = |playback_type: Option<MediaPlaybackType>| {
+        matches!(
+            playback_type,
+            Some(MediaPlaybackType::Video) | Some(MediaPlaybackType::Image)
+        )
+    };
+    if explicit_video(snapshot.media_playback_type)
+        || explicit_video(snapshot.session_playback_type)
+    {
+        return true;
+    }
+    snapshot
+        .thumbnail_aspect_ratio
+        .is_some_and(|ratio| !is_square_ish_artwork(ratio))
+}
+
 /// Hysteresis on top of [`select_best_session`]: keeps the previously chosen
 /// session while it is still listed and active.
 ///
@@ -414,6 +470,14 @@ pub fn prefer_previous_session(
     else {
         return best;
     };
+    // The same session can stop being music (a browser player whose artwork
+    // changes from a square placeholder to a video still, a page that starts a
+    // video): hysteresis must never keep a session that is known not to
+    // qualify. Transient read failures (artwork not loaded yet, an empty
+    // artist mid track-change) are still bridged.
+    if !is_music_eligible_session(&snapshots[index]) && is_definitely_not_music(&snapshots[index]) {
+        return best;
+    }
     let chosen = &snapshots[index];
     let chosen_active = is_active_status(chosen.playback_status);
     let another_active = snapshots
@@ -630,6 +694,64 @@ mod tests {
         assert!(!is_music_eligible_session(&s));
     }
 
+    /// A YouTube video as Chrome reports it: type Music on both fields, the
+    /// channel as artist, no album metadata, 16:9 artwork.
+    fn youtube_video(ratio: f64) -> SessionSnapshot {
+        let mut s = snapshot("Chrome");
+        s.title = "I Cancelled Every Cloud Subscription".into();
+        s.artist = "Linus Tech Tips".into();
+        s.album = String::new();
+        s.album_artist = String::new();
+        s.album_track_count = 0;
+        s.media_playback_type = Some(MediaPlaybackType::Music);
+        s.session_playback_type = Some(MediaPlaybackType::Music);
+        s.duration_seconds = 1300.0;
+        s.thumbnail_aspect_ratio = Some(ratio);
+        s
+    }
+
+    #[test]
+    fn youtube_video_is_not_music() {
+        // 16:9 video still.
+        assert!(!is_music_eligible_session(&youtube_video(16.0 / 9.0)));
+        // 4:3 thumbnail: square-ish enough to pass the old ratio check.
+        assert!(!is_music_eligible_session(&youtube_video(4.0 / 3.0)));
+        // Vertical Shorts.
+        assert!(!is_music_eligible_session(&youtube_video(9.0 / 16.0)));
+    }
+
+    #[test]
+    fn square_artwork_without_album_is_still_music() {
+        // SoundCloud and friends: square art, no album metadata.
+        let mut s = youtube_video(1.0);
+        s.source_app = "Chrome".into();
+        assert!(is_music_eligible_session(&s));
+    }
+
+    #[test]
+    fn wide_artwork_with_album_metadata_is_music() {
+        // A browser music app exposing album data is trusted with 4:3 art.
+        let mut s = youtube_video(4.0 / 3.0);
+        s.album = "Album".into();
+        assert!(is_music_eligible_session(&s));
+    }
+
+    #[test]
+    fn a_native_music_typed_session_with_video_artwork_is_not_music() {
+        // An unrecognised browser/PWA: no browser hint, type says Music.
+        let mut s = youtube_video(16.0 / 9.0);
+        s.source_app = "YouTube".into();
+        assert!(!is_music_eligible_session(&s));
+    }
+
+    #[test]
+    fn edge_is_recognised_as_a_browser() {
+        let mut s = youtube_video(16.0 / 9.0);
+        s.source_app = "Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!MSEdge".into();
+        assert!(is_browser_session(&s.source_app.to_lowercase()));
+        assert!(!is_music_eligible_session(&s));
+    }
+
     #[test]
     fn ties_favour_the_earlier_candidate() {
         let a = snapshot("Spotify.exe");
@@ -740,6 +862,21 @@ mod tests {
         let snapshots = [stopped.clone(), paused.clone()];
         assert_eq!(prefer_previous_session(&snapshots, Some(1), Some(&stopped)), Some(0));
         assert_eq!(prefer_previous_session(&snapshots, Some(0), Some(&paused)), Some(1));
+    }
+
+    #[test]
+    fn a_previous_session_that_stopped_being_music_is_dropped() {
+        // A browser first exposes square placeholder artwork for a video page,
+        // then the real 16:9 still. Hysteresis must not keep it selected.
+        let was_music = snapshot("chrome.exe");
+        let mut now_video = was_music.clone();
+        now_video.thumbnail_aspect_ratio = Some(16.0 / 9.0);
+        let snapshots = [now_video];
+        assert_eq!(select_best_session(&snapshots), None);
+        assert_eq!(
+            prefer_previous_session(&snapshots, None, Some(&was_music)),
+            None
+        );
     }
 
     #[test]
