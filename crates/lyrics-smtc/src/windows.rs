@@ -30,9 +30,9 @@ use windows::Media::MediaPlaybackType as WinMediaPlaybackType;
 use windows::Storage::Streams::{DataReader, IInputStream, IRandomAccessStreamReference};
 
 use crate::{
-    cover_aspect_ratio, detect_mime, is_browser_session, is_music_eligible_session, now_ms,
-    prefer_previous_session, select_best_session, MediaPlaybackType, MediaSource, PlaybackStatus,
-    SessionSnapshot, SmtcPayload,
+    cover_aspect_ratio, detect_mime, effective_status, is_browser_session, is_music_eligible_session,
+    now_ms, prefer_previous_session, select_best_session, MediaPlaybackType, MediaSource,
+    PlaybackStatus, SessionSnapshot, SmtcPayload, STALE_PLAYING_MS,
 };
 
 // ---------------------------------------------------------------------------
@@ -545,7 +545,7 @@ fn poll_once(
     let source_app = snapshot.source_app.trim().to_string();
     let video_id = stable_video_id(&title, &artist, &album, &source_app);
 
-    let is_paused = captured.playback_status != PlaybackStatus::Playing;
+    let is_paused = effective_status(snapshot) != PlaybackStatus::Playing;
     let delay = if is_paused {
         IDLE_POLL_INTERVAL
     } else {
@@ -624,6 +624,16 @@ fn capture_session(session: &GlobalSystemMediaTransportControlsSession) -> Optio
     let thumbnail = media.Thumbnail().ok();
     let thumbnail_aspect_ratio = thumbnail.as_ref().and_then(read_thumbnail_aspect_ratio);
 
+    // A player paused by another one can keep saying "playing" with a frozen
+    // timeline; that stale claim must not compete with the real player.
+    let last_updated_age_ms = timeline
+        .LastUpdatedTime()
+        .ok()
+        .filter(|time| time.UniversalTime != 0)
+        .map(|time| now_ms() - filetime_to_unix_ms(time.UniversalTime));
+    let timeline_stale = playback_status == PlaybackStatus::Playing
+        && last_updated_age_ms.map_or(false, |age| age > STALE_PLAYING_MS);
+
     let snapshot = SessionSnapshot {
         source_app: session
             .SourceAppUserModelId()
@@ -655,6 +665,7 @@ fn capture_session(session: &GlobalSystemMediaTransportControlsSession) -> Optio
             .unwrap_or(0.0),
         has_thumbnail: thumbnail.is_some(),
         thumbnail_aspect_ratio,
+        timeline_stale,
     };
 
     Some(CapturedSession {

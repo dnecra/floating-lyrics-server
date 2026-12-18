@@ -202,6 +202,19 @@
 	let drawnAt = 0;
 	let lastMode = untrack(() => lyricMode);
 
+	// Resuming after a pause: the clock may have been corrected while the page
+	// sat still, so place the lyrics at once instead of playing the catch-up
+	// scroll - that catch-up reads as the animation restarting with a jiggle.
+	let lastPlaying = untrack(() => playing);
+	$effect(() => {
+		const now = playing;
+		if (now === lastPlaying) return;
+		lastPlaying = now;
+		if (!now) return;
+		quietUntil = performance.now() + QUIET;
+		layoutTick++;
+	});
+
 	// How far the whole block is still displaced from its resting place (px), and how
 	// visible it is. Both are written straight to the region, never through the lines.
 	const drift = motionValue(0);
