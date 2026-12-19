@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { asset } from '$app/paths';
-	import { server } from './connection.svelte.ts';
+	import { server, type Presented } from './connection.svelte.ts';
 	import type { Place } from '#lyrics/types';
 
 	/**
@@ -17,40 +17,35 @@
 	}: { place: Place; away?: boolean; songId: number; readyFor?: number } = $props();
 
 	// ---------------------------------------------------------------------
-	// One card, one source of truth.
+	// A pure view of `server.presented`.
 	//
-	// `snapshot()` is what the server says is playing right now; `shown` is what the card
-	// displays. They only ever meet inside `run()`, which is the single place that changes the
-	// card: slide down, swap everything at once while it is invisible, slide up. Text and cover
-	// travel together as one unit, so a half-updated card (new title, old artist or old cover)
-	// can never be on screen, and nothing ever changes while the card is visible.
+	// The connection collects a song's pieces (title, artist, album, cover, theme colour) and
+	// publishes them as ONE settled unit; this component only animates between units. A new song
+	// slides the card down at once, while the next unit is still being settled in the background;
+	// when it is published the card swaps while invisible and slides up. It never changes what is
+	// visible, so there is nothing to race: no half-updated card, no late album, no old colour.
 	// ---------------------------------------------------------------------
-	type Card = { songId: number; title: string; artist: string; album: string; cover: string };
-	const snapshot = (): Card => ({
-		songId,
-		title: server.song?.title ?? '',
-		artist: server.song?.artist ?? '',
-		album: server.song?.album ?? '',
-		cover: server.coverSrc
-	});
-	const keyOf = (card: Card) => JSON.stringify([card.songId, card.title, card.artist, card.album, card.cover]);
-	// a derived string: it only changes when the card's content really does, not on playback ticks
-	const targetKey = $derived(keyOf(snapshot()));
-
-	let shown = $state.raw<Card>({ songId: -1, title: '', artist: '', album: '', cover: '' });
-	let shownKey = '';
+	let shown = $state.raw<Presented>({ songId: -1, title: '', artist: '', album: '', cover: '', coverOk: false, seed: null });
 	let phase = $state<'idle' | 'out' | 'in'>('idle');
 	let cardEl = $state<HTMLElement>();
+	let failedCover = $state(''); // a cover the <img> itself could not show
 	let running = false;
 	let destroyed = false;
+	let wake: (() => void) | undefined;
 
-	const COVER_WAIT_MS = 1200; // the card waits this long for a slow cover, then shows the app icon
-	const SAFETY_MS = 600; // never let a stuck animation freeze the card
+	const SETTLE_MAX_MS = 3000; // a song that never gets published must not freeze the card hidden forever
+	const SAFETY_MS = 600; // nor may a stuck animation
+	const IMG_WAIT_MS = 1500; // nor an <img> that never finishes decoding
 
 	const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 	// requestAnimationFrame never fires in a hidden tab, so it must not be able to stall the card
 	const nextFrame = () =>
 		Promise.race([new Promise<void>((resolve) => requestAnimationFrame(() => resolve())), wait(50)]);
+	const changed = () => new Promise<void>((resolve) => (wake = resolve));
+	// the same card as far as the eye can tell: artist, album, cover and colour refinements are not a new card,
+	// and neither is the same track under a new id (the id includes the album, which can arrive late)
+	const sameFace = (a: Presented, b: Presented) =>
+		a.title === b.title && (a.songId === b.songId || (!!b.title && a.artist === b.artist));
 
 	/** Resolves when the card's CSS transition has really finished: the CSS stays the only place that knows the timings. */
 	async function transitionDone() {
@@ -59,52 +54,54 @@
 		await Promise.race([Promise.all(animations.map((a) => a.finished.catch(() => {}))), wait(SAFETY_MS)]);
 	}
 
-	// Cover pictures are decoded before the card swaps, so the slide-up never reveals an empty box.
-	// Remembered per URL: a repeated request for the same picture shares one load.
-	const covers = new Map<string, Promise<boolean>>();
-	function loadCover(src: string): Promise<boolean> {
-		if (!src) return Promise.resolve(false);
-		let loading = covers.get(src);
-		if (!loading) {
-			const image = new Image();
-			image.src = src;
-			loading = image.decode().then(
-				() => true,
-				() => false
-			);
-			covers.set(src, loading);
-			if (covers.size > 8) covers.delete(covers.keys().next().value!);
-		}
-		return loading;
-	}
-
 	async function run() {
-		if (running) return; // the loop below picks up whatever changed in the meantime
+		if (running) return; // the loop picks up whatever changed in the meantime
 		running = true;
 		try {
-			while (!destroyed && targetKey !== shownKey) {
-				// 1. slide out (nothing to wait for if the card is empty); the cover loads meanwhile
-				loadCover(snapshot().cover);
+			while (!destroyed) {
+				const published = server.presented;
+				const current = published.songId === server.songId; // is it the song playing now?
+				if (current && sameFace(published, shown)) {
+					if (published !== shown) shown = published; // refinements go in place
+					if (phase === 'out') {
+						// the song changed back before the swap: bring the card back
+						phase = 'in';
+						readyFor = shown.songId;
+						await transitionDone();
+					}
+					phase = 'idle';
+					readyFor = shown.songId;
+					break;
+				}
+
+				// The next song is still being settled (its cover may be on its way). The card that is on
+				// screen stays where it is until then: sliding it away now would leave nothing at all
+				// while the cover loads, and that gap reads as a blink.
+				if (!current) {
+					await Promise.race([changed(), wait(SETTLE_MAX_MS)]);
+					continue;
+				}
+
+				// 1. slide out, then swap and slide up: one continuous change of the card
 				phase = 'out';
 				await transitionDone();
-
-				// 2. swap, hidden. Read at swap time, so the freshest data wins.
-				const next = snapshot();
-				const coverOk = await Promise.race([loadCover(next.cover), wait(COVER_WAIT_MS).then(() => false)]);
-				shown = { ...next, cover: coverOk ? next.cover : '' };
-				shownKey = keyOf(next);
-				if (!coverOk && next.cover) {
-					// a late cover still replaces the icon, in place
-					void loadCover(next.cover).then((late) => {
-						if (late && shownKey === keyOf(next)) shown = { ...shown, cover: next.cover };
-					});
+				if (server.presented.songId !== server.songId) {
+					await Promise.race([changed(), wait(SETTLE_MAX_MS)]); // the new song is not published yet
+					continue;
 				}
+
+				// 2. swap everything at once, while invisible, and let it lay out (marquee measures here)
+				shown = server.presented;
 				await tick();
-				await nextFrame(); // lay out (and measure the marquee) while still invisible
+				// The connection already decoded the cover, but the card's own <img> must have its pixels
+				// before the card is revealed, or the cover would pop in a moment after the card.
+				const img = cardEl?.querySelector('img');
+				if (img) await Promise.race([img.decode().catch(() => {}), wait(IMG_WAIT_MS)]);
+				await nextFrame();
 
 				// 3. slide up
 				phase = 'in';
-				readyFor = next.songId;
+				readyFor = shown.songId;
 				await transitionDone();
 				phase = 'idle';
 			}
@@ -114,12 +111,16 @@
 	}
 
 	$effect(() => {
-		targetKey; // the only trigger: any change to what the server says is playing
+		server.songId; // a song change starts the slide-out immediately
+		server.presented; // a published song lets it continue
+		wake?.();
+		wake = undefined;
 		untrack(() => void run());
 	});
 
 	onDestroy(() => {
 		destroyed = true;
+		wake?.();
 	});
 
 	// Lyric-change indicator: the circle and a short label while another lyric
@@ -185,12 +186,12 @@
 <div class="song-info" data-pos={place} data-away={away} data-song-transition={phase} data-changing={changeOn} aria-hidden={away && !changeOn}>
 	<div class="card" bind:this={cardEl} data-empty={!shown.title}>
 		<div class="album-cover">
-			{#if shown.cover}
+			{#if shown.coverOk && shown.cover !== failedCover}
 				<img
 					src={shown.cover}
 					alt=""
 					onerror={() => {
-						shown = { ...shown, cover: '' };
+						failedCover = shown.cover;
 						server.log('cover failed to load');
 					}}
 				/>

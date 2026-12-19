@@ -186,17 +186,20 @@
 				body.classList.remove('lyrics-window-hidden');
 				return;
 			}
-			// A track change reports a pause for a moment before the next song
-			// starts: only then wait. A real pause (the same song) hides at once,
-			// so pausing feels immediate instead of taking seconds.
-			const trackChanging =
-				server.lastSongChangeAt > 0 &&
-				performance.now() - server.lastSongChangeAt < 1000;
-			if (!trackChanging) {
-				body.classList.add('lyrics-window-hidden');
-				return;
-			}
-			const timer = setTimeout(() => body.classList.add('lyrics-window-hidden'), 1000);
+			// A track change reports a pause for a moment, before or after the new song's own
+			// message (and again while it buffers). Fading the whole window out and slowly back in
+			// for that reads as a blink, so a pause only hides the window once it has lasted a beat
+			// and no song change happened in the last moments. A resume cancels it.
+			let timer: ReturnType<typeof setTimeout>;
+			const hideSoon = (delay: number) => {
+				timer = setTimeout(() => {
+					const hold = TRACK_CHANGE_HOLD_MS - (performance.now() - server.lastSongChangeAt);
+					if (server.lastSongChangeAt > 0 && hold > 0) return hideSoon(hold);
+					server.log('window hidden: paused');
+					body.classList.add('lyrics-window-hidden');
+				}, delay);
+			};
+			hideSoon(PAUSE_GRACE_MS);
 			return () => clearTimeout(timer);
 		} else if (server.status === 'closed') {
 			body.classList.remove('lyrics-window-hidden');
@@ -214,6 +217,8 @@
 	// The controls and the song info share one slot at the bottom: while the
 	// controls are up, the song info steps aside.
 	let controlsOpen = $state(false);
+	const PAUSE_GRACE_MS = 800; // a pause must last this long before the window hides
+	const TRACK_CHANGE_HOLD_MS = 3000; // ...and a song change this recent counts as the changeover, not a pause
 	let songInfoFor = $state(-1);
 	// compared with the current song in the page itself, so it is never stale for a song that just began
 	const songInfoReady = $derived(songInfoFor === server.songId);
