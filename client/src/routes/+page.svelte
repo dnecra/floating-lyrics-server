@@ -214,7 +214,9 @@
 	// The controls and the song info share one slot at the bottom: while the
 	// controls are up, the song info steps aside.
 	let controlsOpen = $state(false);
-	let songInfoReady = $state(false);
+	let songInfoFor = $state(-1);
+	// compared with the current song in the page itself, so it is never stale for a song that just began
+	const songInfoReady = $derived(songInfoFor === server.songId);
 
 	const desktop = new MediaQuery('min-width: 768px');
 
@@ -285,7 +287,7 @@
 		</div>
 	{/each}
 
-		<SongInfo bind:ready={songInfoReady} place={settings.position} away={controlsOpen} songId={server.songId} />
+		<SongInfo bind:readyFor={songInfoFor} place={settings.position} away={controlsOpen} songId={server.songId} />
 
 		<LyricControl
 			bind:visible={controlsOpen}

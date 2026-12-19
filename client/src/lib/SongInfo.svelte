@@ -1,84 +1,125 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
-	import { fade } from 'svelte/transition';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { asset } from '$app/paths';
 	import { server } from './connection.svelte.ts';
 	import type { Place } from '#lyrics/types';
 
-	/** `away`: the lyric controls are taking this spot, so step aside. */
-	let { place, away = false, songId, ready = $bindable(false) }: { place: Place; away?: boolean; songId: number; ready?: boolean } = $props();
+	/**
+	 * `away`: the lyric controls are taking this spot, so step aside.
+	 * `readyFor`: the id of the song whose text is laid out on screen. The page compares it with
+	 * the current song id, so "ready" can never be stale for a song that just started.
+	 */
+	let {
+		place,
+		away = false,
+		songId,
+		readyFor = $bindable(-1)
+	}: { place: Place; away?: boolean; songId: number; readyFor?: number } = $props();
 
-	let failed = $state('');
-	// deriveds, so the frequent playback updates don't restart anything
-	const title = $derived(server.song?.title ?? '');
-	const artist = $derived(server.song?.artist ?? '');
-	const album = $derived(server.song?.album ?? '');
-	const cover = $derived(server.coverSrc);
+	// ---------------------------------------------------------------------
+	// One card, one source of truth.
+	//
+	// `snapshot()` is what the server says is playing right now; `shown` is what the card
+	// displays. They only ever meet inside `run()`, which is the single place that changes the
+	// card: slide down, swap everything at once while it is invisible, slide up. Text and cover
+	// travel together as one unit, so a half-updated card (new title, old artist or old cover)
+	// can never be on screen, and nothing ever changes while the card is visible.
+	// ---------------------------------------------------------------------
+	type Card = { songId: number; title: string; artist: string; album: string; cover: string };
+	const snapshot = (): Card => ({
+		songId,
+		title: server.song?.title ?? '',
+		artist: server.song?.artist ?? '',
+		album: server.song?.album ?? '',
+		cover: server.coverSrc
+	});
+	const keyOf = (card: Card) => JSON.stringify([card.songId, card.title, card.artist, card.album, card.cover]);
+	// a derived string: it only changes when the card's content really does, not on playback ticks
+	const targetKey = $derived(keyOf(snapshot()));
 
-	// A song change slides the card down, swaps the metadata, then slides the
-	// new one up: the previous title is never visible next to the new song.
-	type Metadata = { title: string; artist: string; album: string };
-	let shown = $state.raw<Metadata>({ title: '', artist: '', album: '' });
-	let transition = $state<'idle' | 'out' | 'in'>('idle');
-	let initialized = false;
-	let pending: Metadata | null = null;
-	const OUT_MS = 200;
-	const IN_MS = 260;
-	const latest = (): Metadata => ({ title, artist, album });
+	let shown = $state.raw<Card>({ songId: -1, title: '', artist: '', album: '', cover: '' });
+	let shownKey = '';
+	let phase = $state<'idle' | 'out' | 'in'>('idle');
+	let cardEl = $state<HTMLElement>();
+	let running = false;
+	let destroyed = false;
 
-	// A partial payload (a title that arrives a message late, say) must never blank the
-	// card: a field only replaces what is on screen once it actually has a value.
-	function commit(next: Metadata) {
-		const merged = {
-			title: next.title || shown.title,
-			artist: next.artist || shown.artist,
-			album: next.album || shown.album
-		};
-		if (merged.title !== shown.title || merged.artist !== shown.artist || merged.album !== shown.album) shown = merged;
+	const COVER_WAIT_MS = 1200; // the card waits this long for a slow cover, then shows the app icon
+	const SAFETY_MS = 600; // never let a stuck animation freeze the card
+
+	const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+	// requestAnimationFrame never fires in a hidden tab, so it must not be able to stall the card
+	const nextFrame = () =>
+		Promise.race([new Promise<void>((resolve) => requestAnimationFrame(() => resolve())), wait(50)]);
+
+	/** Resolves when the card's CSS transition has really finished: the CSS stays the only place that knows the timings. */
+	async function transitionDone() {
+		await tick(); // the new data attribute is in the DOM
+		const animations = cardEl?.getAnimations() ?? []; // also flushes pending style, so the transition is listed
+		await Promise.race([Promise.all(animations.map((a) => a.finished.catch(() => {}))), wait(SAFETY_MS)]);
 	}
 
-	// The album cover is swapped only once the picture has loaded, so the box never goes
-	// empty between songs; the old and new pictures cross-fade instead. Until a cover has
-	// loaded the slot shows a spinner, never the browser's broken-image glyph; if it takes
-	// too long the app icon stands in.
-	const COVER_TIMEOUT_MS = 5000;
-	let displayCover = $state('');
-	let coverLoading = $state(false);
-	let coverTimeout: ReturnType<typeof setTimeout> | undefined;
-	let wantedCover = '';
-	$effect(() => {
-		const next = cover;
-		untrack(() => {
-			if (next === wantedCover) return;
-			wantedCover = next;
-			clearTimeout(coverTimeout);
-			if (!next) {
-				displayCover = '';
-				coverLoading = false;
-				return;
-			}
-			coverLoading = true;
+	// Cover pictures are decoded before the card swaps, so the slide-up never reveals an empty box.
+	// Remembered per URL: a repeated request for the same picture shares one load.
+	const covers = new Map<string, Promise<boolean>>();
+	function loadCover(src: string): Promise<boolean> {
+		if (!src) return Promise.resolve(false);
+		let loading = covers.get(src);
+		if (!loading) {
 			const image = new Image();
-			image.onload = () => {
-				clearTimeout(coverTimeout);
-				if (wantedCover !== next) return;
-				displayCover = next;
-				coverLoading = false;
-			};
-			image.onerror = () => {
-				clearTimeout(coverTimeout);
-				if (wantedCover !== next) return;
-				failed = next;
-				displayCover = '';
-				coverLoading = false;
-			};
-			// Never wait forever: the placeholder shows after this (a late load
-			// still swaps the real cover in).
-			coverTimeout = setTimeout(() => {
-				if (wantedCover === next) coverLoading = false;
-			}, COVER_TIMEOUT_MS);
-			image.src = next;
-		});
+			image.src = src;
+			loading = image.decode().then(
+				() => true,
+				() => false
+			);
+			covers.set(src, loading);
+			if (covers.size > 8) covers.delete(covers.keys().next().value!);
+		}
+		return loading;
+	}
+
+	async function run() {
+		if (running) return; // the loop below picks up whatever changed in the meantime
+		running = true;
+		try {
+			while (!destroyed && targetKey !== shownKey) {
+				// 1. slide out (nothing to wait for if the card is empty); the cover loads meanwhile
+				loadCover(snapshot().cover);
+				phase = 'out';
+				await transitionDone();
+
+				// 2. swap, hidden. Read at swap time, so the freshest data wins.
+				const next = snapshot();
+				const coverOk = await Promise.race([loadCover(next.cover), wait(COVER_WAIT_MS).then(() => false)]);
+				shown = { ...next, cover: coverOk ? next.cover : '' };
+				shownKey = keyOf(next);
+				if (!coverOk && next.cover) {
+					// a late cover still replaces the icon, in place
+					void loadCover(next.cover).then((late) => {
+						if (late && shownKey === keyOf(next)) shown = { ...shown, cover: next.cover };
+					});
+				}
+				await tick();
+				await nextFrame(); // lay out (and measure the marquee) while still invisible
+
+				// 3. slide up
+				phase = 'in';
+				readyFor = next.songId;
+				await transitionDone();
+				phase = 'idle';
+			}
+		} finally {
+			running = false;
+		}
+	}
+
+	$effect(() => {
+		targetKey; // the only trigger: any change to what the server says is playing
+		untrack(() => void run());
+	});
+
+	onDestroy(() => {
+		destroyed = true;
 	});
 
 	// Lyric-change indicator: the circle and a short label while another lyric
@@ -90,10 +131,7 @@
 	let changeOn = $state(false);
 	let changeShownAt = 0;
 	let hideTimer: ReturnType<typeof setTimeout> | undefined;
-	onDestroy(() => {
-		clearTimeout(coverTimeout);
-		clearTimeout(hideTimer);
-	});
+	onDestroy(() => clearTimeout(hideTimer));
 	$effect(() => {
 		const info = server.fetchInfo;
 		if (info.candidatePending) {
@@ -119,60 +157,6 @@
 			noOther ? 1400 : Math.max(0, MIN_SHOWN - (performance.now() - changeShownAt))
 		);
 	});
-	// A new song slides the old card down, swaps the metadata while it is out
-	// of sight, then slides the new one up. `ready` turns true once the new
-	// text is laid out, so the lyrics draw against the real layout.
-	$effect(() => {
-		songId; // Re-run only when the server identifies a different song.
-		ready = false;
-		if (!initialized) {
-			initialized = true;
-			shown = untrack(latest);
-			const frame = requestAnimationFrame(() => { ready = true; });
-			return () => cancelAnimationFrame(frame);
-		}
-
-		transition = 'out';
-		let frame: number | undefined;
-		let finishTimer: ReturnType<typeof setTimeout> | undefined;
-		const swapTimer = setTimeout(() => {
-			commit(latest()); // read at swap time, not when the song changed
-			pending = null; // anything queued before this swap is in it already
-			transition = 'in';
-			frame = requestAnimationFrame(() => { ready = true; });
-			finishTimer = setTimeout(() => { transition = 'idle'; }, IN_MS);
-		}, OUT_MS);
-
-		return () => {
-			clearTimeout(swapTimer);
-			clearTimeout(finishTimer);
-			if (frame !== undefined) cancelAnimationFrame(frame);
-		};
-	});
-
-	// Metadata that lands mid-transition waits for it to finish instead of
-	// popping in half way through. With nothing on screen yet there is nothing
-	// to pop, so it shows right away.
-	$effect(() => {
-		const next = latest();
-		untrack(() => {
-			if (transition === 'idle' || !shown.title) commit(next);
-			else pending = next;
-		});
-	});
-	$effect(() => {
-		if (transition !== 'idle' || !pending) return;
-		const next = pending;
-		pending = null;
-		untrack(() => commit(next));
-	});
-
-	// pictures cross-fade instead of popping; less motion skips the fade (transitions run client-side only)
-	function coverFade(node: Element) {
-		if (matchMedia('(prefers-reduced-motion: reduce)').matches) return { duration: 0 };
-		return fade(node, { duration: 260 });
-	}
-
 	// scrolls the text back and forth, only when it doesn't fit on its one line
 	function marquee(node: HTMLElement) {
 		const run = node.firstElementChild as HTMLElement;
@@ -198,44 +182,33 @@
 	}
 </script>
 
-<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-changing={changeOn} aria-hidden={away && !changeOn}>
-	{#if shown.title}
-		<div class="card">
-			<div class="album-cover">
-				{#if displayCover && displayCover !== failed}
-					<!-- the next picture is already loaded when it gets here, so the two can cross-fade -->
-					{#key displayCover}
-						{@const src = displayCover}
-						<img
-							src={src}
-							alt=""
-							in:coverFade
-							out:coverFade
-							onload={(event) => ((event.currentTarget as HTMLElement).style.visibility = 'visible')}
-							onerror={() => {
-								failed = src;
-								server.log('cover failed to load');
-							}}
-						/>
-					{/key}
-				{:else if coverLoading}
-					<span class="cover-spinner" aria-hidden="true"></span>
-				{:else}
-					<span
-						class="cover-placeholder"
-						style:background-image={`url(${asset('icon.png')})`}
-						aria-hidden="true"
-					></span>
-				{/if}
-			</div>
-			<div class="song-text">
-				<p class="title" use:marquee><span class="run"><span class="word">{shown.title}</span></span></p>
-				{#if shown.artist || shown.album}
-					<p class="artist" use:marquee><span class="run"><span class="word">{shown.artist}{#if shown.artist && shown.album}<span class="sep">—</span>{/if}{shown.album}</span></span></p>
-				{/if}
-			</div>
+<div class="song-info" data-pos={place} data-away={away} data-song-transition={phase} data-changing={changeOn} aria-hidden={away && !changeOn}>
+	<div class="card" bind:this={cardEl} data-empty={!shown.title}>
+		<div class="album-cover">
+			{#if shown.cover}
+				<img
+					src={shown.cover}
+					alt=""
+					onerror={() => {
+						shown = { ...shown, cover: '' };
+						server.log('cover failed to load');
+					}}
+				/>
+			{:else}
+				<span
+					class="cover-placeholder"
+					style:background-image={`url(${asset('icon.png')})`}
+					aria-hidden="true"
+				></span>
+			{/if}
 		</div>
-	{/if}
+		<div class="song-text">
+			<p class="title" use:marquee><span class="run"><span class="word">{shown.title}</span></span></p>
+			{#if shown.artist || shown.album}
+				<p class="artist" use:marquee><span class="run"><span class="word">{shown.artist}{#if shown.artist && shown.album}<span class="sep">—</span>{/if}{shown.album}</span></span></p>
+			{/if}
+		</div>
+	</div>
 	<!-- Lyric-change indicator only: no loader for plain fetching or cache reads. -->
 	<div class="lyrics-loader" data-visible={changeOn} aria-hidden={!changeOn}>
 		<div class="loader-card">
@@ -286,6 +259,11 @@
 		opacity: 1;
 		transform: translateY(0);
 		transition-duration: 0.26s;
+	}
+	/* Nothing to show yet: parked at the slide-out position, so the first card slides up too. */
+	.song-info .card[data-empty='true'] {
+		opacity: 0;
+		transform: translateY(10px);
 	}
 	/* The lyric-change circle takes the card's spot, so the card steps aside
 	   while it shows. */
@@ -342,17 +320,6 @@
 		width: 100%;
 		height: 100%;
 		object-fit: cover;
-		/* a late or failed fetch must never paint a half-loaded image or the
-		   browser's broken-image glyph: only show it once it really loaded */
-		visibility: hidden;
-	}
-	.cover-spinner {
-		width: calc(var(--dock-h) * 0.55);
-		height: calc(var(--dock-h) * 0.55);
-		border-radius: 50%;
-		border: 1.5px solid color-mix(in srgb, var(--ink) 22%, transparent);
-		border-top-color: var(--ink);
-		animation: spin 0.9s linear infinite;
 	}
 	/* the app icon stands in for a cover that is missing or took too long; a
 	   background image never paints a broken-image glyph if the asset is gone */
@@ -468,8 +435,7 @@
 		.lyrics-loader[data-visible='true'] {
 			transition: none;
 		}
-		.loader-cover,
-		.cover-spinner {
+		.loader-cover {
 			animation: none;
 		}
 	}
