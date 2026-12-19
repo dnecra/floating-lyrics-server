@@ -30,9 +30,9 @@ use windows::Media::MediaPlaybackType as WinMediaPlaybackType;
 use windows::Storage::Streams::{DataReader, IInputStream, IRandomAccessStreamReference};
 
 use crate::{
-    cover_aspect_ratio, detect_mime, is_browser_session, is_music_eligible_session, now_ms,
-    prefer_previous_session, select_best_session, MediaPlaybackType, MediaSource, PlaybackStatus,
-    SessionSnapshot, SmtcPayload, STALE_PLAYING_MS,
+    cover_aspect_ratio, detect_mime, is_active_status, is_browser_session, is_music_eligible_session,
+    now_ms, prefer_previous_session, select_best_session, MediaPlaybackType, MediaSource,
+    PlaybackStatus, SessionSnapshot, SmtcPayload, STALE_PLAYING_MS,
 };
 
 // ---------------------------------------------------------------------------
@@ -379,11 +379,17 @@ impl MediaSource for WindowsMediaSource {
                 // A session that vanished for one poll (two players fighting
                 // over the OS "current session", or a track change) must not
                 // read as "playback stopped": repeat the last known payload
-                // for a moment instead.
-                if let Some((last, at)) = &self.last_payload {
-                    if at.elapsed() < SESSION_GRACE {
-                        return Some(last.clone());
+                // for a moment instead. Only while something still plays:
+                // when the player was paused (or closed on pause), the stop
+                // is real and must reach the client at once.
+                if outcome.saw_active_session {
+                    if let Some((last, at)) = &self.last_payload {
+                        if at.elapsed() < SESSION_GRACE {
+                            return Some(last.clone());
+                        }
+                        self.last_payload = None;
                     }
+                } else {
                     self.last_payload = None;
                 }
                 Some(payload)
@@ -454,6 +460,9 @@ struct PollOutcome {
     observed: Option<GlobalSystemMediaTransportControlsSession>,
     /// Identity of the session the payload came from, carried to the next poll.
     selected: Option<SessionSnapshot>,
+    /// Some session was actively playing this poll: a missing payload is then
+    /// a momentary gap (track change, session hand-off), not a real stop.
+    saw_active_session: bool,
 }
 
 fn poll_once(
@@ -496,19 +505,20 @@ fn poll_once(
             delay: IDLE_POLL_INTERVAL,
             observed: None,
             selected: None,
+            saw_active_session: false,
         });
     }
 
     let mut captures: Vec<CapturedSession> = Vec::new();
     let mut snapshots: Vec<SessionSnapshot> = Vec::new();
-    let mut saw_playing_session = false;
+    let mut saw_active_session = false;
     let mut saw_music_typed_session = false;
     for session in &candidates {
         let Some(captured) = capture_session(session) else {
             continue;
         };
-        if captured.snapshot.playback_status == PlaybackStatus::Playing {
-            saw_playing_session = true;
+        if is_active_status(captured.snapshot.playback_status) {
+            saw_active_session = true;
         }
         if is_music_eligible_session(&captured.snapshot) {
             saw_music_typed_session = true;
@@ -519,7 +529,7 @@ fn poll_once(
 
     let best = prefer_previous_session(&snapshots, select_best_session(&snapshots), previous);
     let Some(best_index) = best else {
-        let reason = if saw_playing_session {
+        let reason = if saw_active_session {
             if saw_music_typed_session {
                 "blocked_music_candidate"
             } else {
@@ -533,6 +543,7 @@ fn poll_once(
             delay: IDLE_POLL_INTERVAL,
             observed: None,
             selected: None,
+            saw_active_session,
         });
     };
 
@@ -598,6 +609,7 @@ fn poll_once(
         delay,
         observed: Some(captured.session.clone()),
         selected: Some(snapshot.clone()),
+        saw_active_session: is_active_status(captured.playback_status),
     })
 }
 

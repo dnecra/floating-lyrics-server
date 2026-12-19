@@ -82,6 +82,11 @@ class LyricsConnection {
 		return this.#sync.positionSettled;
 	}
 
+	/** performance.now() of the last song change, for pause-hide decisions. */
+	get lastSongChangeAt() {
+		return this.#sync.lastSongChangeAt;
+	}
+
 	get elapsed() {
 		return this.#sync.elapsed;
 	}

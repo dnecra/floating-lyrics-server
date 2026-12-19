@@ -15,11 +15,15 @@
 	const album = $derived(server.song?.album ?? '');
 	const cover = $derived(server.coverSrc);
 
-	// A song change swaps the metadata at once: no fade of the previous song
-	// (it read as a blink between the old and the new title).
+	// A song change slides the card down, swaps the metadata, then slides the
+	// new one up: the previous title is never visible next to the new song.
 	type Metadata = { title: string; artist: string; album: string };
 	let shown = $state.raw<Metadata>({ title: '', artist: '', album: '' });
+	let transition = $state<'idle' | 'out' | 'in'>('idle');
 	let initialized = false;
+	let pending: Metadata | null = null;
+	const OUT_MS = 200;
+	const IN_MS = 260;
 	const latest = (): Metadata => ({ title, artist, album });
 
 	// A partial payload (a title that arrives a message late, say) must never blank the
@@ -137,25 +141,51 @@
 			shownAt = performance.now();
 		}, SHOW_AFTER);
 	});
-	// A new song swaps the metadata at once: letting the previous title fade
-	// out while the next song already runs reads as a blink. `ready` waits one
-	// frame only, so the new text is laid out before the lyrics draw.
+	// A new song slides the old card down, swaps the metadata while it is out
+	// of sight, then slides the new one up. `ready` turns true once the new
+	// text is laid out, so the lyrics draw against the real layout.
 	$effect(() => {
 		songId; // Re-run only when the server identifies a different song.
 		ready = false;
 		if (!initialized) {
 			initialized = true;
 			shown = untrack(latest);
-		} else {
-			untrack(() => commit(latest())); // read at swap time, not when the song changed
+			const frame = requestAnimationFrame(() => { ready = true; });
+			return () => cancelAnimationFrame(frame);
 		}
-		const frame = requestAnimationFrame(() => { ready = true; });
-		return () => cancelAnimationFrame(frame);
+
+		transition = 'out';
+		let frame: number | undefined;
+		let finishTimer: ReturnType<typeof setTimeout> | undefined;
+		const swapTimer = setTimeout(() => {
+			commit(latest()); // read at swap time, not when the song changed
+			pending = null; // anything queued before this swap is in it already
+			transition = 'in';
+			frame = requestAnimationFrame(() => { ready = true; });
+			finishTimer = setTimeout(() => { transition = 'idle'; }, IN_MS);
+		}, OUT_MS);
+
+		return () => {
+			clearTimeout(swapTimer);
+			clearTimeout(finishTimer);
+			if (frame !== undefined) cancelAnimationFrame(frame);
+		};
 	});
 
-	// Metadata that lands a message late fills the card in right away.
+	// Metadata that lands mid-transition waits for it to finish instead of
+	// popping in half way through. With nothing on screen yet there is nothing
+	// to pop, so it shows right away.
 	$effect(() => {
 		const next = latest();
+		untrack(() => {
+			if (transition === 'idle' || !shown.title) commit(next);
+			else pending = next;
+		});
+	});
+	$effect(() => {
+		if (transition !== 'idle' || !pending) return;
+		const next = pending;
+		pending = null;
 		untrack(() => commit(next));
 	});
 
@@ -190,7 +220,7 @@
 	}
 </script>
 
-<div class="song-info" data-pos={place} data-away={away} data-loading={loaderOn} aria-hidden={away && !loaderOn}>
+<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-loading={loaderOn} aria-hidden={away && !loaderOn}>
 	{#if shown.title}
 		<div class="card">
 			<div class="album-cover">
@@ -265,6 +295,19 @@
 		min-width: 0;
 		transition: opacity 0.22s ease-out, transform 0.22s ease-out;
 	}
+	/* Song change: the old card slides down out of sight, the new one slides
+	   up into place. The metadata is swapped at the bottom, so the two titles
+	   are never on screen together. */
+	.song-info[data-song-transition='out'] .card {
+		opacity: 0;
+		transform: translateY(10px);
+		transition-duration: 0.2s;
+	}
+	.song-info[data-song-transition='in'] .card {
+		opacity: 1;
+		transform: translateY(0);
+		transition-duration: 0.26s;
+	}
 	/* The loader takes the card's spot, so the card steps aside while it shows. */
 	.song-info[data-loading='true'] .card {
 		opacity: 0;
@@ -281,7 +324,9 @@
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.song-info,
-		.song-info[data-away='true'] .card {
+		.song-info[data-away='true'] .card,
+		.song-info[data-song-transition='out'] .card,
+		.song-info[data-song-transition='in'] .card {
 			transition: none;
 		}
 	}

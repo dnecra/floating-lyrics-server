@@ -86,6 +86,12 @@ export class LyricsSync {
 	lines = $state.raw<Line[]>([]);
 	active = $state(-1);
 	/**
+	 * performance.now() of the last song change. A pause right after one is
+	 * usually the gap between two tracks, not a real pause, so the UI waits
+	 * before hiding for it.
+	 */
+	lastSongChangeAt = $state(0);
+	/**
 	 * False from a song change until the position can be trusted: the first progress sample for
 	 * the new song has arrived (or POSITION_SETTLE_MS passed, or playback is paused). The first
 	 * position after a change can be a stale replay; drawing the lyrics at it would put them on
@@ -140,6 +146,7 @@ export class LyricsSync {
 
 		const changed = this.song?.videoId !== videoId;
 		if (changed) {
+			this.lastSongChangeAt = performance.now();
 			this.#baseAt = 0; // no drift across songs
 			this.#options.onFetch?.('not requested');
 			this.#log(`song ${videoId}`);

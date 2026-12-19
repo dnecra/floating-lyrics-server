@@ -186,9 +186,17 @@
 				body.classList.remove('lyrics-window-hidden');
 				return;
 			}
-			// A track change can report a pause for a moment: only hide the window
-			// once the pause has stuck, so the hand-over does not fade it out and in.
-			const timer = setTimeout(() => body.classList.add('lyrics-window-hidden'), 700);
+			// A track change reports a pause for a moment before the next song
+			// starts: only then wait. A real pause (the same song) hides at once,
+			// so pausing feels immediate instead of taking seconds.
+			const trackChanging =
+				server.lastSongChangeAt > 0 &&
+				performance.now() - server.lastSongChangeAt < 1000;
+			if (!trackChanging) {
+				body.classList.add('lyrics-window-hidden');
+				return;
+			}
+			const timer = setTimeout(() => body.classList.add('lyrics-window-hidden'), 1000);
 			return () => clearTimeout(timer);
 		} else if (server.status === 'closed') {
 			body.classList.remove('lyrics-window-hidden');
