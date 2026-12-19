@@ -81,12 +81,43 @@
 		});
 	});
 
-	// The circle only marks a lyric change (switching to another candidate
-	// version). Plain loading has no indicator: the lyrics simply appear when
-	// they arrive.
-	const changingLyrics = $derived(server.fetchInfo.candidatePending);
+	// Lyric-change indicator: the circle and a short label while another lyric
+	// version is fetched. Plain loading (a new song, the lyrics cache) stays
+	// silent: the lyrics simply appear when they arrive.
+	const MIN_SHOWN = 450; // ms the indicator stays once it has appeared
+	let changeTitle = $state('Changing lyrics');
+	let changeSub = $state('');
+	let changeOn = $state(false);
+	let changeShownAt = 0;
+	let hideTimer: ReturnType<typeof setTimeout> | undefined;
 	onDestroy(() => {
 		clearTimeout(coverTimeout);
+		clearTimeout(hideTimer);
+	});
+	$effect(() => {
+		const info = server.fetchInfo;
+		if (info.candidatePending) {
+			clearTimeout(hideTimer);
+			changeTitle = 'Changing lyrics';
+			changeSub =
+				info.totalCandidates != null && info.totalCandidates > 1
+					? `${(((info.candidateOffset ?? -1) + 1) % info.totalCandidates) + 1}/${info.totalCandidates}`
+					: '';
+			if (!changeOn) changeShownAt = performance.now();
+			changeOn = true;
+			return;
+		}
+		if (!changeOn) return;
+		// The request finished. With a single version there was nothing to
+		// switch to: say so, briefly, instead of flashing an empty circle.
+		const noOther =
+			info.state !== 'failed' && info.totalCandidates != null && info.totalCandidates <= 1;
+		if (noOther) changeSub = 'No other lyrics found';
+		clearTimeout(hideTimer);
+		hideTimer = setTimeout(
+			() => (changeOn = false),
+			noOther ? 1400 : Math.max(0, MIN_SHOWN - (performance.now() - changeShownAt))
+		);
 	});
 	// A new song slides the old card down, swaps the metadata while it is out
 	// of sight, then slides the new one up. `ready` turns true once the new
@@ -167,7 +198,7 @@
 	}
 </script>
 
-<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-changing={changingLyrics} aria-hidden={away && !changingLyrics}>
+<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-changing={changeOn} aria-hidden={away && !changeOn}>
 	{#if shown.title}
 		<div class="card">
 			<div class="album-cover">
@@ -205,9 +236,17 @@
 			</div>
 		</div>
 	{/if}
-	<!-- The only indicator left: a circle while switching lyric versions. -->
-	<div class="lyrics-loader" data-visible={changingLyrics} aria-hidden={!changingLyrics}>
-		<div class="loader-cover" aria-hidden="true"></div>
+	<!-- Lyric-change indicator only: no loader for plain fetching or cache reads. -->
+	<div class="lyrics-loader" data-visible={changeOn} aria-hidden={!changeOn}>
+		<div class="loader-card">
+			<div class="loader-cover" aria-hidden="true"></div>
+			<div class="song-text">
+				<p class="title">{changeTitle}</p>
+				{#if changeSub}
+					<p class="artist">{changeSub}</p>
+				{/if}
+			</div>
+		</div>
 	</div>
 </div>
 
@@ -393,6 +432,20 @@
 	}
 	.song-info[data-pos='right'] .lyrics-loader {
 		justify-content: flex-end;
+	}
+	.loader-card {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: clamp(16px, 0.833vw, 21px);
+		min-width: 0;
+	}
+	.song-info[data-pos='left'] .loader-card {
+		justify-content: flex-start;
+	}
+	.song-info[data-pos='right'] .loader-card {
+		flex-direction: row-reverse;
+		justify-content: flex-start;
 	}
 	/* the lyric-change indicator: a minimal circular spinner */
 	.loader-cover {
