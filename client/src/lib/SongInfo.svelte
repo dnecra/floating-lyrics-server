@@ -81,65 +81,12 @@
 		});
 	});
 
-	// Transient notice: shown while the lyrics are on their way (a new song, or the next
-	// candidate), then gone again on its own. A short delay keeps an instant answer from
-	// flashing it, and a minimum on screen keeps a near-instant one from blinking.
-	let loaderTitle = $state('Loading lyrics');
-	let loaderSub = $state('');
-	let loaderOn = $state(false);
-	let showTimer: ReturnType<typeof setTimeout> | undefined;
-	let hideTimer: ReturnType<typeof setTimeout> | undefined;
-	let waitingSince = 0;
-	let shownAt = 0;
-	let lastKind: 'loading' | 'candidate' = 'loading';
-	let noticeTitle = 'Loading lyrics';
-	let noticeSub = '';
-	const SHOW_AFTER = 180; // ms of waiting before the loader appears
-	const MIN_SHOWN = 450; // ms it stays once it has appeared
+	// The circle only marks a lyric change (switching to another candidate
+	// version). Plain loading has no indicator: the lyrics simply appear when
+	// they arrive.
+	const changingLyrics = $derived(server.fetchInfo.candidatePending);
 	onDestroy(() => {
-		clearTimeout(showTimer);
-		clearTimeout(hideTimer);
 		clearTimeout(coverTimeout);
-	});
-	$effect(() => {
-		const info = server.fetchInfo;
-		const candidate = info.candidatePending;
-		const waiting = candidate || server.lyricsState === 'loading';
-		noticeTitle = candidate ? 'Changing lyrics' : 'Loading lyrics';
-		noticeSub =
-			candidate && info.totalCandidates != null
-				? info.totalCandidates <= 1
-					? 'No other lyrics found'
-					: `${(((info.candidateOffset ?? -1) + 1) % info.totalCandidates) + 1}/${info.totalCandidates}`
-				: '';
-		if (!waiting) {
-			if (!waitingSince) return;
-			waitingSince = 0;
-			clearTimeout(showTimer);
-			clearTimeout(hideTimer);
-			// only one version: say so, even when the answer came too fast to show a loader
-			if (lastKind === 'candidate' && info.state !== 'failed' && info.totalCandidates != null && info.totalCandidates <= 1) {
-				loaderTitle = 'Changing lyrics';
-				loaderSub = 'No other lyrics found';
-				loaderOn = true;
-				hideTimer = setTimeout(() => (loaderOn = false), 1400);
-			} else if (loaderOn) {
-				hideTimer = setTimeout(() => (loaderOn = false), Math.max(0, MIN_SHOWN - (performance.now() - shownAt)));
-			}
-			return;
-		}
-		if (waitingSince) return; // already waiting: the text is read when it shows
-		waitingSince = performance.now();
-		lastKind = candidate ? 'candidate' : 'loading';
-		clearTimeout(hideTimer);
-		clearTimeout(showTimer);
-		showTimer = setTimeout(() => {
-			if (!waitingSince) return;
-			loaderTitle = noticeTitle;
-			loaderSub = noticeSub;
-			loaderOn = true;
-			shownAt = performance.now();
-		}, SHOW_AFTER);
 	});
 	// A new song slides the old card down, swaps the metadata while it is out
 	// of sight, then slides the new one up. `ready` turns true once the new
@@ -220,7 +167,7 @@
 	}
 </script>
 
-<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-loading={loaderOn} aria-hidden={away && !loaderOn}>
+<div class="song-info" data-pos={place} data-away={away} data-song-transition={transition} data-changing={changingLyrics} aria-hidden={away && !changingLyrics}>
 	{#if shown.title}
 		<div class="card">
 			<div class="album-cover">
@@ -258,16 +205,9 @@
 			</div>
 		</div>
 	{/if}
-	<div class="lyrics-loader" data-visible={loaderOn} aria-hidden={!loaderOn}>
-		<div class="loader-card">
-			<div class="loader-cover" aria-hidden="true"></div>
-			<div class="song-text">
-				<p class="title">{loaderTitle}</p>
-				{#if loaderSub}
-					<p class="artist">{loaderSub}</p>
-				{/if}
-			</div>
-		</div>
+	<!-- The only indicator left: a circle while switching lyric versions. -->
+	<div class="lyrics-loader" data-visible={changingLyrics} aria-hidden={!changingLyrics}>
+		<div class="loader-cover" aria-hidden="true"></div>
 	</div>
 </div>
 
@@ -308,8 +248,9 @@
 		transform: translateY(0);
 		transition-duration: 0.26s;
 	}
-	/* The loader takes the card's spot, so the card steps aside while it shows. */
-	.song-info[data-loading='true'] .card {
+	/* The lyric-change circle takes the card's spot, so the card steps aside
+	   while it shows. */
+	.song-info[data-changing='true'] .card {
 		opacity: 0;
 		transform: translateY(-8px);
 	}
@@ -453,21 +394,7 @@
 	.song-info[data-pos='right'] .lyrics-loader {
 		justify-content: flex-end;
 	}
-	.loader-card {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: clamp(16px, 0.833vw, 21px);
-		min-width: 0;
-	}
-	.song-info[data-pos='left'] .loader-card {
-		justify-content: flex-start;
-	}
-	.song-info[data-pos='right'] .loader-card {
-		flex-direction: row-reverse;
-		justify-content: flex-start;
-	}
-	/* the album-cover slot becomes a minimal circular spinner */
+	/* the lyric-change indicator: a minimal circular spinner */
 	.loader-cover {
 		flex: none;
 		width: var(--dock-h);
