@@ -87,7 +87,7 @@
 	}
 </script>
 
-<div class="song-info" data-pos={place} data-away={away} data-changing={changeOn} aria-hidden={away && !changeOn}>
+<div class="song-info" data-hover-area="song-info" data-pos={place} data-away={away} data-changing={changeOn} aria-hidden={away && !changeOn}>
 	<div class="cards">
 		<!-- an each, not a key block: the leaving card keeps its own song while it slides out -->
 		{#each server.presented.title ? [server.presented] : [] as shown (shown.card)}
