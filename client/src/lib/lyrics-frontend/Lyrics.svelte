@@ -625,8 +625,7 @@
 		if (!els.length) return;
 		// how long the wave needs at normal speed, against what the line has left before the next takes over
 		const last = Math.max(...els.map((word) => Number(word.dataset.delay)));
-		const glows = els.some((word) => word.querySelector('.glow'));
-		const full = last + (duration + (glows ? 0.2 : 0)) * 1000;
+		const full = last + duration * 1000;
 		const room = untrack(() => {
 			const next = lines[current + 1];
 			// paused or on the last line, the line stays up as long as it takes
@@ -647,7 +646,7 @@
 			if (!glow) return [{ go: bounce, at, el: word, glow: false }];
 			return [
 				{ go: bounce, at, el: word, glow: false },
-				{ go: animate(glow, { opacity: [0, 1, 0] }, { duration: (duration + 0.2) * scale, delay, times, ease: 'easeInOut' }), at, el: glow, glow: true }
+				{ go: animate(glow, { opacity: [0, 1, 0] }, { duration: duration * scale, delay, times, ease }), at, el: glow, glow: true }
 			];
 		});
 		waves.set(row, running);

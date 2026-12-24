@@ -12,6 +12,8 @@ type Status = 'connecting' | 'open' | 'closed';
  * published as one unit once they have settled.
  */
 export type Presented = {
+	/** Goes up only for a new card, so in-place refinements (album, cover) do not animate. */
+	card: number;
 	songId: number;
 	title: string;
 	artist: string;
@@ -23,9 +25,15 @@ export type Presented = {
 	/** Theme seed of this cover; null: no cover or a greyscale one. */
 	seed: number | null;
 };
-const NOTHING: Presented = { songId: 0, title: '', artist: '', album: '', cover: '', coverOk: false, seed: null };
+const NOTHING: Presented = { card: 0, songId: 0, title: '', artist: '', album: '', cover: '', coverOk: false, seed: null };
 
 const QUIET_MS = 450; // a new song is published once its metadata stopped changing for this long
+// Even a complete set of metadata can be half old: some players send the new title with the
+// previous artist or cover for a moment. Publishing that at once slides the card twice.
+const COMPLETE_QUIET_MS = 500;
+// A skip in the middle of a song can report the new id while the title is still the old one, with
+// another artist, album or cover. That mix is held back, so the old song does not slide in again.
+const STALE_TITLE_MS = 1500;
 const MAX_SETTLE_MS = 1500; // ...but never later than this after the first piece arrived
 // Players often announce the title and artist first and the artwork a moment later (the SMTC
 // source re-reads the thumbnail on every poll for exactly that reason). A song whose cover URL
@@ -100,7 +108,8 @@ function sampleSeed(src: string): Promise<number | null> {
 				canvas.width = canvas.height = 64;
 				const context = canvas.getContext('2d', { willReadFrequently: true });
 				if (!context) return fail();
-				context.drawImage(image, 0, 0, 64, 64);
+				const side = Math.min(image.naturalWidth, image.naturalHeight);
+				context.drawImage(image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2, side, side, 0, 0, 64, 64);
 				resolve(await seedFromPixels(context.getImageData(0, 0, 64, 64).data));
 			} catch {
 				fail();
@@ -239,7 +248,7 @@ class LyricsConnection {
 	#attempt = 0;
 	#stopped = true;
 	#quiet: ReturnType<typeof setTimeout> | undefined;
-	#latest: Omit<Presented, 'coverOk' | 'seed'> = NOTHING;
+	#latest: Omit<Presented, 'card' | 'coverOk' | 'seed'> = NOTHING;
 	#latestKey = '';
 	#settleStart = 0;
 	/** The last cover URL seen for a track, so a poll that reports no artwork cannot take it away. */
@@ -399,8 +408,9 @@ class LyricsConnection {
 			delay = Math.max(0, COVER_APPEAR_MS - sinceFirst);
 		} else {
 			const complete = latest.title && latest.artist && latest.album;
-			delay = complete ? 0 : Math.min(QUIET_MS, Math.max(0, MAX_SETTLE_MS - sinceFirst));
+			delay = complete ? COMPLETE_QUIET_MS : Math.min(QUIET_MS, Math.max(0, MAX_SETTLE_MS - sinceFirst));
 		}
+		if (latest.title && latest.title === shown.title) delay = Math.max(delay, STALE_TITLE_MS);
 		clearTimeout(this.#quiet);
 		this.#quiet = setTimeout(() => void this.#publish(key), delay);
 	}
@@ -418,7 +428,7 @@ class LyricsConnection {
 		// A colour that is not known yet keeps the previous one: going through white on the way
 		// to the real colour would be a second, needless colour change.
 		const [coverOk, seed] = settled ?? [false, this.presented.seed];
-		this.presented = { ...latest, coverOk, seed };
+		this.presented = { ...latest, card: this.presented.card + 1, coverOk, seed };
 		// why the placeholder shows, if it does: no cover URL came, the image failed, or it is still loading
 		const coverState = !settled ? 'late' : coverOk ? 'ready' : latest.cover ? 'failed' : 'none';
 		this.log(`song ${latest.songId} presented after ${since}ms, cover ${coverState}, seed ${seed?.toString(16) ?? '-'}`);

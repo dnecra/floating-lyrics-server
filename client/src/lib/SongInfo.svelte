@@ -1,127 +1,25 @@
 <script lang="ts">
-	import { onDestroy, tick, untrack } from 'svelte';
+	import { onDestroy } from 'svelte';
+	import { prefersReducedMotion } from 'svelte/motion';
+	import { fly } from 'svelte/transition';
 	import { asset } from '$app/paths';
-	import { server, type Presented } from './connection.svelte.ts';
+	import { server } from './connection.svelte.ts';
 	import type { Place } from '#lyrics/types';
 
-	/**
-	 * `away`: the lyric controls are taking this spot, so step aside.
-	 * `readyFor`: the id of the song whose text is laid out on screen. The page compares it with
-	 * the current song id, so "ready" can never be stale for a song that just started.
-	 */
-	let {
-		place,
-		away = false,
-		songId,
-		readyFor = $bindable(-1)
-	}: { place: Place; away?: boolean; songId: number; readyFor?: number } = $props();
+	/** `away`: the lyric controls are taking this spot, so step aside. */
+	let { place, away = false }: { place: Place; away?: boolean } = $props();
 
-	// ---------------------------------------------------------------------
-	// A pure view of `server.presented`.
-	//
-	// The connection collects a song's pieces (title, artist, album, cover, theme colour) and
-	// publishes them as ONE settled unit; this component only animates between units. A new song
-	// slides the card down at once, while the next unit is still being settled in the background;
-	// when it is published the card swaps while invisible and slides up. It never changes what is
-	// visible, so there is nothing to race: no half-updated card, no late album, no old colour.
-	// ---------------------------------------------------------------------
-	let shown = $state.raw<Presented>({ songId: -1, title: '', artist: '', album: '', cover: '', coverOk: false, seed: null });
-	let phase = $state<'idle' | 'out' | 'in'>('idle');
-	let cardEl = $state<HTMLElement>();
+	// The card is a plain view of `server.presented`, which the connection publishes only once a
+	// song has settled. A new `card` number slides the old card down, then the new one up.
+	// Svelte runs both transitions, so there is no animation state to manage here.
+	const OUT_MS = 200;
+	const IN_MS = 260;
+	const slide = $derived(
+		prefersReducedMotion.current
+			? { out: { duration: 0 }, in: { duration: 0 } }
+			: { out: { y: 10, duration: OUT_MS }, in: { y: 10, duration: IN_MS, delay: OUT_MS } }
+	);
 	let failedCover = $state(''); // a cover the <img> itself could not show
-	let running = false;
-	let destroyed = false;
-	let wake: (() => void) | undefined;
-
-	const SETTLE_MAX_MS = 3000; // a song that never gets published must not freeze the card hidden forever
-	const SAFETY_MS = 600; // nor may a stuck animation
-	const IMG_WAIT_MS = 1500; // nor an <img> that never finishes decoding
-
-	const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-	// requestAnimationFrame never fires in a hidden tab, so it must not be able to stall the card
-	const nextFrame = () =>
-		Promise.race([new Promise<void>((resolve) => requestAnimationFrame(() => resolve())), wait(50)]);
-	const changed = () => new Promise<void>((resolve) => (wake = resolve));
-	// the same card as far as the eye can tell: artist, album, cover and colour refinements are not a new card,
-	// and neither is the same track under a new id (the id includes the album, which can arrive late)
-	const sameFace = (a: Presented, b: Presented) =>
-		a.title === b.title && (a.songId === b.songId || (!!b.title && a.artist === b.artist));
-
-	/** Resolves when the card's CSS transition has really finished: the CSS stays the only place that knows the timings. */
-	async function transitionDone() {
-		await tick(); // the new data attribute is in the DOM
-		const animations = cardEl?.getAnimations() ?? []; // also flushes pending style, so the transition is listed
-		await Promise.race([Promise.all(animations.map((a) => a.finished.catch(() => {}))), wait(SAFETY_MS)]);
-	}
-
-	async function run() {
-		if (running) return; // the loop picks up whatever changed in the meantime
-		running = true;
-		try {
-			while (!destroyed) {
-				const published = server.presented;
-				const current = published.songId === server.songId; // is it the song playing now?
-				if (current && sameFace(published, shown)) {
-					if (published !== shown) shown = published; // refinements go in place
-					if (phase === 'out') {
-						// the song changed back before the swap: bring the card back
-						phase = 'in';
-						readyFor = shown.songId;
-						await transitionDone();
-					}
-					phase = 'idle';
-					readyFor = shown.songId;
-					break;
-				}
-
-				// The next song is still being settled (its cover may be on its way). The card that is on
-				// screen stays where it is until then: sliding it away now would leave nothing at all
-				// while the cover loads, and that gap reads as a blink.
-				if (!current) {
-					await Promise.race([changed(), wait(SETTLE_MAX_MS)]);
-					continue;
-				}
-
-				// 1. slide out, then swap and slide up: one continuous change of the card
-				phase = 'out';
-				await transitionDone();
-				if (server.presented.songId !== server.songId) {
-					await Promise.race([changed(), wait(SETTLE_MAX_MS)]); // the new song is not published yet
-					continue;
-				}
-
-				// 2. swap everything at once, while invisible, and let it lay out (marquee measures here)
-				shown = server.presented;
-				await tick();
-				// The connection already decoded the cover, but the card's own <img> must have its pixels
-				// before the card is revealed, or the cover would pop in a moment after the card.
-				const img = cardEl?.querySelector('img');
-				if (img) await Promise.race([img.decode().catch(() => {}), wait(IMG_WAIT_MS)]);
-				await nextFrame();
-
-				// 3. slide up
-				phase = 'in';
-				readyFor = shown.songId;
-				await transitionDone();
-				phase = 'idle';
-			}
-		} finally {
-			running = false;
-		}
-	}
-
-	$effect(() => {
-		server.songId; // a song change starts the slide-out immediately
-		server.presented; // a published song lets it continue
-		wake?.();
-		wake = undefined;
-		untrack(() => void run());
-	});
-
-	onDestroy(() => {
-		destroyed = true;
-		wake?.();
-	});
 
 	// Lyric-change indicator: the circle and a short label while another lyric
 	// version is fetched. Plain loading (a new song, the lyrics cache) stays
@@ -183,32 +81,37 @@
 	}
 </script>
 
-<div class="song-info" data-pos={place} data-away={away} data-song-transition={phase} data-changing={changeOn} aria-hidden={away && !changeOn}>
-	<div class="card" bind:this={cardEl} data-empty={!shown.title}>
-		<div class="album-cover">
-			{#if shown.coverOk && shown.cover !== failedCover}
-				<img
-					src={shown.cover}
-					alt=""
-					onerror={() => {
-						failedCover = shown.cover;
-						server.log('cover failed to load');
-					}}
-				/>
-			{:else}
-				<span
-					class="cover-placeholder"
-					style:background-image={`url(${asset('icon.png')})`}
-					aria-hidden="true"
-				></span>
-			{/if}
-		</div>
-		<div class="song-text">
-			<p class="title" use:marquee><span class="run"><span class="word">{shown.title}</span></span></p>
-			{#if shown.artist || shown.album}
-				<p class="artist" use:marquee><span class="run"><span class="word">{shown.artist}{#if shown.artist && shown.album}<span class="sep">—</span>{/if}{shown.album}</span></span></p>
-			{/if}
-		</div>
+<div class="song-info" data-pos={place} data-away={away} data-changing={changeOn} aria-hidden={away && !changeOn}>
+	<div class="cards">
+		<!-- an each, not a key block: the leaving card keeps its own song while it slides out -->
+		{#each server.presented.title ? [server.presented] : [] as shown (shown.card)}
+			<div class="card" in:fly={slide.in} out:fly={slide.out}>
+				<div class="album-cover">
+					{#if shown.coverOk && shown.cover !== failedCover}
+						<img
+							src={shown.cover}
+							alt=""
+							onerror={() => {
+								failedCover = shown.cover;
+								server.log('cover failed to load');
+							}}
+						/>
+					{:else}
+						<span
+							class="cover-placeholder"
+							style:background-image={`url(${asset('icon.png')})`}
+							aria-hidden="true"
+						></span>
+					{/if}
+				</div>
+				<div class="song-text">
+					<p class="title" use:marquee><span class="run"><span class="word">{shown.title}</span></span></p>
+					{#if shown.artist || shown.album}
+						<p class="artist" use:marquee><span class="run"><span class="word">{shown.artist}{#if shown.artist && shown.album}<span class="sep">—</span>{/if}{shown.album}</span></span></p>
+					{/if}
+				</div>
+			</div>
+		{/each}
 	</div>
 	<!-- Lyric-change indicator only: no loader for plain fetching or cache reads. -->
 	<div class="lyrics-loader" data-visible={changeOn} aria-hidden={!changeOn}>
@@ -225,7 +128,7 @@
 </div>
 
 <style>
-	/* the old and new song share one grid cell while they cross-fade */
+	/* the card and the lyric-change loader share one grid cell */
 	.song-info {
 		font-family: var(--lyric-font, 'Inter Tight Variable'), sans-serif;
 		flex: none;
@@ -239,6 +142,14 @@
 		opacity: 1;
 		transition: opacity 0.5s ease, transform 0.16s ease, visibility 0s;
 	}
+	/* holds the card; during a song change the old and new one share its single cell */
+	.cards {
+		grid-area: 1 / 1;
+		display: grid;
+		grid-template: 100% / minmax(0, 1fr);
+		min-width: 0;
+		transition: opacity 0.22s ease-out, transform 0.22s ease-out;
+	}
 	.card {
 		grid-area: 1 / 1;
 		display: flex;
@@ -246,35 +157,19 @@
 		align-items: center;
 		gap: clamp(16px, 0.833vw, 21px);
 		min-width: 0;
-		transition: opacity 0.22s ease-out, transform 0.22s ease-out;
-	}
-	/* Song change: the old card slides down out of sight, the new one slides
-	   up into place. The metadata is swapped at the bottom, so the two titles
-	   are never on screen together. */
-	.song-info[data-song-transition='out'] .card {
-		opacity: 0;
-		transform: translateY(10px);
-		transition-duration: 0.2s;
-	}
-	.song-info[data-song-transition='in'] .card {
-		opacity: 1;
-		transform: translateY(0);
-		transition-duration: 0.26s;
-	}
-	/* Nothing to show yet: parked at the slide-out position, so the first card slides up too. */
-	.song-info .card[data-empty='true'] {
-		opacity: 0;
-		transform: translateY(10px);
+		/* stays on its own layer, so the text is not redrawn differently as a fade starts and ends */
+		will-change: opacity, transform;
+		backface-visibility: hidden;
 	}
 	/* The lyric-change circle takes the card's spot, so the card steps aside
 	   while it shows. */
-	.song-info[data-changing='true'] .card {
+	.song-info[data-changing='true'] .cards {
 		opacity: 0;
 		transform: translateY(-8px);
 	}
 	/* The control bar takes this spot: only the card steps aside. The loader is
 	   transient status and must stay visible while a lyric change is running. */
-	.song-info[data-away='true'] .card {
+	.song-info[data-away='true'] .cards {
 		opacity: 0;
 		transform: translateY(-8px);
 		visibility: hidden;
@@ -283,9 +178,7 @@
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.song-info,
-		.song-info[data-away='true'] .card,
-		.song-info[data-song-transition='out'] .card,
-		.song-info[data-song-transition='in'] .card {
+		.song-info[data-away='true'] .cards {
 			transition: none;
 		}
 	}
@@ -333,6 +226,9 @@
 	}
 	.song-text {
 		min-width: 0;
+	}
+	.card .title {
+		color: var(--ink-bright);
 	}
 	.title {
 		font-size: clamp(12px, 0.625vw, 15px);
@@ -431,7 +327,7 @@
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {
-		.card,
+		.cards,
 		.lyrics-loader,
 		.lyrics-loader[data-visible='true'] {
 			transition: none;

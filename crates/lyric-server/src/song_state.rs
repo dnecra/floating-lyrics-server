@@ -52,6 +52,12 @@ impl Clock for FakeClock {
 const NEW_SONG_TIMING_GUARD_MS: i64 = 1500;
 const NEW_SONG_TIMING_GUARD_MAX_INITIAL_ELAPSED_SECONDS: f64 = 1.0;
 
+/// During a manual skip a player can update title, artist and album one at a time, and each mix
+/// hashes to its own video id. A new id must stay unchanged this long before it is believed.
+const SONG_SWITCH_HOLD_MS: i64 = 600;
+/// Same title under a new id is almost always such a mix, so it has to last much longer.
+const SAME_TITLE_HOLD_MS: i64 = 2500;
+
 #[derive(Debug, Clone, PartialEq)]
 struct SongSnapshot {
     video_id: String,
@@ -70,6 +76,8 @@ pub struct SongState {
     last_playback_paused: Option<bool>,
     guard_video_id: Option<String>,
     guard_started_at: i64,
+    /// A new video id waiting to be confirmed, and when it was first seen.
+    pending_song: Option<(String, i64)>,
 }
 
 fn value_string(value: Option<&Value>) -> String {
@@ -245,6 +253,7 @@ impl SongState {
             return messages;
         }
         if matches!(object.get("hasSession"), Some(Value::Bool(false))) {
+            self.pending_song = None;
             if let Some(latest) = self.latest.clone() {
                 let mut updated = latest.as_object().cloned().unwrap_or_default();
                 updated.insert("isPaused".into(), Value::Bool(true));
@@ -268,8 +277,38 @@ impl SongState {
         let Some(song_data) = normalize_song_data(&Value::Object(input)) else {
             return messages;
         };
+        if !self.song_confirmed(&song_data, now_ms) {
+            return messages;
+        }
         self.maybe_broadcast(song_data, now_ms, &mut messages);
         messages
+    }
+
+    /// False while a new song has not yet lasted long enough to be trusted.
+    fn song_confirmed(&mut self, song_data: &Value, now_ms: i64) -> bool {
+        let id = value_string(song_data.get("videoId"));
+        let Some(latest) = self.latest.as_ref() else {
+            return true; // the first song has nothing to flicker against
+        };
+        if value_string(latest.get("videoId")) == id {
+            self.pending_song = None;
+            return true;
+        }
+        let since = match &self.pending_song {
+            Some((pending, since)) if *pending == id => *since,
+            _ => {
+                self.pending_song = Some((id, now_ms));
+                now_ms
+            }
+        };
+        let same_title =
+            truthy_string(latest.get("title")) == truthy_string(song_data.get("title"));
+        let hold = if same_title { SAME_TITLE_HOLD_MS } else { SONG_SWITCH_HOLD_MS };
+        if now_ms - since < hold {
+            return false;
+        }
+        self.pending_song = None;
+        true
     }
 
     fn maybe_broadcast(&mut self, song_data: Value, now_ms: i64, messages: &mut Vec<Value>) {
@@ -428,6 +467,22 @@ mod tests {
         assert_eq!(first[0]["data"]["isPaused"], true);
         let second = state.on_payload(&no_session, 3000);
         assert_eq!(second.len(), 1);
+    }
+
+    #[test]
+    fn half_updated_metadata_during_a_skip_is_not_broadcast() {
+        let mut state = SongState::default();
+        state.on_payload(&payload(30.0, false), 1000);
+        let mut mix = payload(31.0, false);
+        mix["videoId"] = json!("mix");
+        mix["artist"] = json!("Next Artist");
+        assert!(state.on_payload(&mix, 2000).is_empty());
+        let mut next = payload(0.0, false);
+        next["videoId"] = json!("vid2");
+        next["title"] = json!("Next Song");
+        assert!(state.on_payload(&next, 2250).is_empty());
+        let messages = state.on_payload(&next, 2900);
+        assert_eq!(messages[0]["data"]["videoId"], json!("vid2"));
     }
 
     #[test]

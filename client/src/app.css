@@ -3,6 +3,7 @@
 :root {
 	--bg: #050505;
 	--ink: #ffffff;
+	--ink-bright: #ffffff;
 	--text-bg: rgba(18, 18, 18, 1);
 	--text-bg-inset: 0.15em;
 
@@ -49,6 +50,7 @@
 
 /* registered, so a new song's lyric colours fade in like the ambient background */
 @property --ink { syntax: '<color>'; inherits: true; initial-value: #ffffff; }
+@property --ink-bright { syntax: '<color>'; inherits: true; initial-value: #ffffff; }
 @property --text-bg { syntax: '<color>'; inherits: true; initial-value: #121212; }
 
 * { box-sizing: border-box; margin: 0; }
@@ -70,12 +72,12 @@ body {
 }
 
 /* Fade the complete page, including the ambient background, without stopping playback.
-   Hiding is quick (a pause should feel immediate); revealing keeps the slow, soft fade. */
+   Both directions are slow and soft. */
 body.lyrics-window-hidden {
 	opacity: 0;
 	visibility: hidden;
 	pointer-events: none;
-	transition: opacity 350ms ease, visibility 0s linear 350ms;
+	transition: opacity 1400ms cubic-bezier(0.45, 0, 0.55, 1), visibility 0s linear 1400ms;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -89,7 +91,7 @@ body.lyrics-window-hidden {
 	position: relative; height: 100%; overflow: hidden; color: var(--ink); text-align: center;
 	display: grid; grid-template: minmax(0, 1fr) var(--dock-h) / minmax(0, 1fr);
 	row-gap: 8px; padding: 21px;
-	transition: --ink 2s ease, --text-bg 2s ease;
+	transition: --ink 2s ease, --ink-bright 2s ease, --text-bg 2s ease;
 }
 .window[data-pos='left'] { text-align: left; }
 .window[data-pos='right'] { text-align: right; }
@@ -220,6 +222,8 @@ body.lyrics-window-hidden {
 /* lines not being sung; a little higher, because the whole line is already dimmed */
 .line.unlit .word {
 	opacity: 0.42;
+	/* a sung line dims gently; lighting a word up stays quick (.word above) */
+	transition: opacity 0.9s ease;
 }
 /* text background, one box per word */
 .word::before {

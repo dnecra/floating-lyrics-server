@@ -217,11 +217,12 @@
 	// The controls and the song info share one slot at the bottom: while the
 	// controls are up, the song info steps aside.
 	let controlsOpen = $state(false);
-	const PAUSE_GRACE_MS = 800; // a pause must last this long before the window hides
-	const TRACK_CHANGE_HOLD_MS = 3000; // ...and a song change this recent counts as the changeover, not a pause
-	let songInfoFor = $state(-1);
-	// compared with the current song in the page itself, so it is never stale for a song that just began
-	const songInfoReady = $derived(songInfoFor === server.songId);
+	// Skipping a song reports a short pause before the new song is confirmed (the server holds it
+	// for 600 ms or more), so this has to be longer than that gap or the window blinks.
+	const PAUSE_GRACE_MS = 1500;
+	const TRACK_CHANGE_HOLD_MS = 1000; // ...and a song change this recent counts as the changeover, not a pause
+	// true once the card holds the current song: the lyrics wait for that
+	const songInfoReady = $derived(server.presented.songId === server.songId);
 
 	const desktop = new MediaQuery('min-width: 768px');
 
@@ -261,6 +262,7 @@
 	style:--line-weight={weight.main}
 	style:--line-translation-weight={weight.translation}
 	style:--ink={colors.ink}
+	style:--ink-bright={colors.bright}
 	style:--text-bg={colors.bg}
 >
 	<DebugPanel />
@@ -292,7 +294,7 @@
 		</div>
 	{/each}
 
-		<SongInfo bind:readyFor={songInfoFor} place={settings.position} away={controlsOpen} songId={server.songId} />
+		<SongInfo place={settings.position} away={controlsOpen} />
 
 		<LyricControl
 			bind:visible={controlsOpen}

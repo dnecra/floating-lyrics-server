@@ -2,6 +2,9 @@ import { lyricsToLines } from './lrc';
 import { LYRICS_RETRY_DELAYS_MS, nextTickDelay, POSITION_SETTLE_MS, resolveActive } from './timing';
 import type { Line, SongData } from './types';
 
+/** A position this far behind our clock (seconds) on pause is stale, not a seek. */
+const PAUSE_STALE_MAX_S = 10;
+
 export type LyricsState = 'idle' | 'loading' | 'ready' | 'missing';
 
 /** Where the current lyrics came from and how the request is doing. */
@@ -106,6 +109,8 @@ export class LyricsSync {
 	#clock: ReturnType<typeof setTimeout> | undefined;
 	#baseElapsed = 0;
 	#baseAt = 0;
+	/** An outdated position that came with a pause and was ignored; repeats of it are ignored too. */
+	#stalePause: number | null = null;
 	#fetchKey = '';
 	#fetchId = 0;
 	/** Invalidates an in-flight candidate switch when the song changes. */
@@ -148,6 +153,7 @@ export class LyricsSync {
 		if (changed) {
 			this.lastSongChangeAt = performance.now();
 			this.#baseAt = 0; // no drift across songs
+			this.#stalePause = null;
 			this.#options.onFetch?.('not requested');
 			this.#log(`song ${videoId}`);
 			this.lines = [];
@@ -457,7 +463,19 @@ export class LyricsSync {
 			!paused && sampledAtMs > 0
 				? Math.max(0, Math.min(5, (Date.now() - sampledAtMs) / 1000))
 				: 0;
-		const next = Math.max(0, (Number.isFinite(elapsed) ? elapsed : 0) + age);
+		let next = Math.max(0, (Number.isFinite(elapsed) ? elapsed : 0) + age);
+		// A pause often arrives with the player's last reported position, a little behind our clock.
+		// Following it would scroll the lyrics back (the jiggle), so stay where we are.
+		if (!paused) this.#stalePause = null;
+		else if (!this.paused && this.#baseAt) {
+			const ours = this.#estimate(performance.now());
+			if (ours > next && ours - next < PAUSE_STALE_MAX_S) {
+				this.#stalePause = next;
+				next = ours;
+			}
+		} else if (this.#stalePause !== null && Math.abs(next - this.#stalePause) < 0.5) {
+			next = this.#baseElapsed;
+		}
 		// positive drift: our clock was ahead of the server sample
 		const drift = this.#baseAt ? Math.round((this.#estimate(performance.now()) - next) * 1000) : null;
 		this.#options.onSample?.(sampledAtMs > 0 ? Math.round(Date.now() - sampledAtMs) : null, drift);
