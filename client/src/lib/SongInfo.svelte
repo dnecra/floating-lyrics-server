@@ -317,6 +317,13 @@
 		flex-direction: row-reverse;
 		justify-content: flex-start;
 	}
+	/* the loader follows the lyrics' text background; padding keeps the
+	   spinner and text off the box edges */
+	:global(.window[data-bg='solid']) .loader-card {
+		padding: 0.35em 0.55em;
+		border-radius: 0.15em;
+		background: var(--text-bg);
+	}
 	/* the lyric-change indicator: a minimal circular spinner */
 	.loader-cover {
 		flex: none;
