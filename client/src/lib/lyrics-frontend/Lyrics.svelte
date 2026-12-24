@@ -114,6 +114,7 @@
 	const calm = () => (reducedMotion ??= matchMedia('(prefers-reduced-motion: reduce)')).matches;
 	let devFancyDisabled = $state(false);
 	const fancyOff = () => devFancyDisabled;
+	const visuallyHidden = () => document.hidden || document.body.classList.contains('lyrics-window-hidden');
 
 	// One spring value per line is the only thing that ever writes its position.
 	type Row = {
@@ -138,6 +139,8 @@
 	let positioned = $state(false); // reveal only after the first layout has been applied
 	let manual = $state<number | null>(null);
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let scrollFrame = 0;
+	let pendingScroll = 0;
 	let enterTimer: ReturnType<typeof setTimeout> | undefined;
 	const current = $derived(active); // only changes when the line number does
 
@@ -163,7 +166,28 @@
 		trail = active;
 	});
 
-	const rows = () => [...region.querySelectorAll<HTMLElement>('.line')];
+	// Row identity is stable for a lyrics payload. Refresh only after the keyed DOM changes.
+	let rowCache: HTMLElement[] = [];
+	const rows = () => rowCache.length ? rowCache : (rowCache = [...region.querySelectorAll<HTMLElement>('.line')]);
+	type Metrics = { tops: number[]; heights: number[]; view: number; stageTop: number; tailFont: number; lastMargin: number };
+	let metrics: Metrics | undefined;
+	let metricsDirty = true;
+	let fitDirty = true;
+	function invalidateLayout(refit = true) {
+		metricsDirty = true;
+		if (refit) fitDirty = true;
+	}
+	function measure(els: HTMLElement[]): Metrics {
+		if (!metricsDirty && metrics && metrics.tops.length === els.length) return metrics;
+		const tops = els.map(el => el.offsetTop);
+		const heights = els.map(el => el.offsetHeight);
+		const first = getComputedStyle(els[0]);
+		metrics = { tops, heights, view: stage.clientHeight, stageTop: stage.offsetTop,
+			tailFont: parseFloat(first.fontSize) || 32,
+			lastMargin: parseFloat(getComputedStyle(els[els.length - 1]).marginBottom) || 0 };
+		metricsDirty = false;
+		return metrics;
+	}
 
 	onMount(() => {
 		let alive = true;
@@ -173,17 +197,28 @@
 			devFancyDisabled = root.classList.contains('dev-no-fancy');
 		});
 		classObserver.observe(root, { attributes: true, attributeFilter: ['class'] });
+		let wasHidden = visuallyHidden();
+		const bodyObserver = new MutationObserver(() => {
+			const hidden = visuallyHidden();
+			if (hidden === wasHidden) return;
+			wasHidden = hidden;
+			visibility();
+			if (!hidden) { invalidateLayout(); layoutTick++; }
+		});
+		bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 		void stage.offsetHeight; // lay out once so the font starts loading
 		let waitTimer: ReturnType<typeof setTimeout> | undefined;
 		const wait = new Promise((done) => (waitTimer = setTimeout(done, 1200)));
 		Promise.race([document.fonts.ready, wait]).then(() => requestAnimationFrame(() => alive && (ready = true)));
-		return () => { alive = false; clearTimeout(waitTimer); classObserver.disconnect(); };
+		return () => { alive = false; clearTimeout(waitTimer); classObserver.disconnect(); bodyObserver.disconnect(); };
 	});
 
 	// tell the mover whenever the stage or any line changes size
 	$effect(() => {
 		void lines;
-		const observer = new ResizeObserver(() => layoutTick++);
+		rowCache = [];
+		invalidateLayout();
+		const observer = new ResizeObserver(() => { invalidateLayout(); layoutTick++; });
 		observer.observe(stage);
 		rows().forEach((el) => observer.observe(el));
 		return () => observer.disconnect();
@@ -261,18 +296,20 @@
 	// Browsing can bring any line into that middle slot.
 	function layout(els: HTMLElement[], index: number, view: number, browsing: number | null, hold = false) {
 		const at = (i: number) => els[Math.min(Math.max(i, 0), els.length - 1)];
-		const bottom = (i: number) => at(i).offsetTop + at(i).offsetHeight;
-		const middle = (i: number) => at(i).offsetTop + at(i).offsetHeight / 2;
+		const m = measure(els);
+		const idx = (i: number) => Math.min(Math.max(i, 0), els.length - 1);
+		const bottom = (i: number) => m.tops[idx(i)] + m.heights[idx(i)];
+		const middle = (i: number) => m.tops[idx(i)] + m.heights[idx(i)] / 2;
 		// the bottom of the group when line `i` is in the middle of the three
 		const slot = (i: number) => {
 			const next = i + 1 < els.length ? at(i + 1) : null;
-			if (next) return next.offsetTop + next.offsetHeight;
-			return bottom(i) + (parseFloat(getComputedStyle(at(i)).marginBottom) || 0);
+			if (next) return bottom(i + 1);
+			return bottom(i) + m.lastMargin;
 		};
 		// room under the group, so descenders and the feather never reach the edge of the box
 		// Single mode rests the active line itself on the bottom edge, in every position.
 		const single = lyricMode === 'single';
-		const tail = (parseFloat(getComputedStyle(els[0]).fontSize) || 32) * (single ? 0.25 : 0.6);
+		const tail = m.tailFont * (single ? 0.25 : 0.6);
 		// before the first line, the first line waits at the focus
 		const focus = Math.max(index, 0);
 		const anchor = (single || hold ? bottom(focus) : slot(focus)) + tail;
@@ -281,7 +318,7 @@
 		let floor = view - tail - slot(els.length - 1);
 		if (place === 'middle' && !single) {
 			// centred on the screen
-			const centre = window.innerHeight / 2 - stage.offsetTop;
+			const centre = window.innerHeight / 2 - m.stageTop;
 			follow = centre - middle(focus);
 			ceil = centre - middle(0);
 			floor = centre - middle(els.length - 1);
@@ -357,9 +394,12 @@
 	function run(index: number, browsing: number | null) {
 		const els = rows();
 		const view = stage.clientHeight;
-		if (!els.length || !view) return;
+		if (!els.length || !view || visuallyHidden()) return;
 
-		fit(els);
+		if (fitDirty) {
+			fitDirty = false;
+			fit(els);
+		}
 		const { S, anchor, follow, tail } = layout(els, index, view, browsing, holding && browsing === null);
 		const focus = Math.max(index, 0);
 		const shown = (i: number) => {
@@ -367,11 +407,10 @@
 			return Math.abs(i - focus) <= around;
 		};
 		// read everything first, then write, so the browser lays out once
-		const tops = els.map((el) => el.offsetTop);
-		const heights = els.map((el) => el.offsetHeight);
+		const { tops, heights, stageTop } = measure(els);
 
 		// for zoom to scale around: the screen's centre, or the bottom of the kept lines
-		drawnAt = place === 'middle' && lyricMode !== 'single' ? window.innerHeight / 2 - stage.offsetTop : anchor - tail + follow;
+		drawnAt = place === 'middle' && lyricMode !== 'single' ? window.innerHeight / 2 - stageTop : anchor - tail + follow;
 		const hold = holding && browsing === null;
 		feather(tops, heights, index, follow, anchor, tail, hold);
 		const relaid = !same(tops, lastTops) || view !== lastView || place !== lastPlace || lyricMode !== lastMode;
@@ -398,7 +437,7 @@
 								: inEntrance
 									? 'reenter'
 									: 'seek'
-		const still = calm() || fancyOff() || document.hidden || performance.now() < quietUntil;
+		const still = calm() || fancyOff() || visuallyHidden() || performance.now() < quietUntil;
 		const now = performance.now();
 		const jump = !still && (mode === 'browse' || mode === 'release' || mode === 'seek');
 
@@ -507,6 +546,11 @@
 	}
 
 	$effect(() => {
+		void zoom; void showRoma; void showTr; void width; void lyricMode; void place;
+		invalidateLayout();
+	});
+
+	$effect(() => {
 		// everything that can change where lines should be
 		void layoutTick;
 		void fancyOff();
@@ -580,10 +624,16 @@
 	// rather than sped up or snapped, which would show as a jiggle.
 	type Wave = { go: AnimationPlaybackControls; at: number; el: HTMLElement; glow: boolean }; // `at`: when it starts, in ms
 	const waves = new Map<HTMLElement, Wave[]>();
+	const settling = new Set<Animation>();
 	const SETTLE = 0.18; // seconds a leftover wave takes to come to rest
 
 	function settle(row: HTMLElement) {
 		const list = waves.get(row);
+		// Cancel only settling animations belonging to this row, not unrelated effects.
+		for (const animation of settling) {
+			const target = (animation.effect as KeyframeEffect | null)?.target;
+			if (target instanceof Element && row.contains(target)) animation.cancel();
+		}
 		if (!list) return;
 		waves.delete(row);
 		const now = performance.now();
@@ -596,7 +646,9 @@
 			const to = glow ? { opacity: '0' } : { transform: 'translateY(0px)' };
 			if (glow ? Number(from) < 0.01 : from === 'none') return;
 			// plain WAAPI: it blends a mid-wave matrix into rest, and leaves no inline style behind
-			el.animate([glow ? { opacity: from } : { transform: from }, to], { duration: SETTLE * 1000, easing: 'ease-out' });
+			const animation = el.animate([glow ? { opacity: from } : { transform: from }, to], { duration: SETTLE * 1000, easing: 'ease-out' });
+			settling.add(animation);
+			void animation.finished.catch(() => {}).finally(() => settling.delete(animation));
 		});
 	}
 
@@ -616,7 +668,7 @@
 		}
 		const { frames, duration, times, ease } = WAVES.bounce;
 		const row = rows()[current];
-		if (!row || calm() || document.hidden) return;
+		if (!row || calm() || visuallyHidden()) return;
 		[...waves.keys()].forEach(settle); // the previous line's, and this one's if it is activated again within its own wave
 		const again = played.get(row);
 		if (again && again.kind === lyricAnimation && performance.now() - again.at < REPLAY_MS) return;
@@ -651,7 +703,7 @@
 		});
 		waves.set(row, running);
 	});
-	$effect(() => () => waves.forEach((list) => list.forEach(({ go }) => go.cancel())));
+	$effect(() => () => { waves.forEach((list) => list.forEach(({ go }) => go.cancel())); settling.forEach(a => a.cancel()); });
 
 	// romaji and translation rows grow and shrink in place instead of popping in
 	// (`transition:` always reports "both", so this is wired up as separate in: and out:)
@@ -663,6 +715,7 @@
 		// write after every row has been measured, so the page is laid out once, not once per row
 		queueMicrotask(() => {
 			if (open) Object.assign(node.style, { height: '0px', marginTop: '0px', opacity: '0' });
+			if (!node.isConnected) return;
 			const go = animate(
 				node,
 				open
@@ -671,7 +724,7 @@
 				{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }
 			);
 			if (open) {
-				go.finished.then(() => ['height', 'margin-top', 'opacity', 'overflow'].forEach((p) => node.style.removeProperty(p)));
+				void go.finished.then(() => ['height', 'margin-top', 'opacity', 'overflow'].forEach((p) => node.style.removeProperty(p))).catch(() => {});
 			}
 		});
 		return { duration: 0 };
@@ -682,7 +735,7 @@
 	// queued up would all play at once on return. Drop it and place everything.
 	let quietUntil = 0;
 	function visibility() {
-		if (!document.hidden) quietUntil = performance.now() + QUIET;
+		if (!visuallyHidden()) quietUntil = performance.now() + QUIET;
 		driftRun?.stop();
 		drift.jump(0);
 		region.classList.remove('travelling', 'entering', 'solo');
@@ -692,6 +745,7 @@
 
 	// ── browsing ────────────────────────────────────────────────────────────
 	function release() {
+		cancelAnimationFrame(scrollFrame); scrollFrame = 0; pendingScroll = 0;
 		clearTimeout(timer);
 		manual = null;
 	}
@@ -710,11 +764,19 @@
 	});
 
 	function scrollLines(delta: number) {
-		const els = rows();
-		if (!els.length || lyricMode === 'single') return;
-		const { follow, floor, ceil } = layout(els, active, stage.clientHeight, null, holding);
-		manual = Math.max(floor, Math.min(ceil, (manual ?? follow) - delta));
-		rest();
+		if (!Number.isFinite(delta) || lyricMode === 'single') return;
+		pendingScroll += delta;
+		if (scrollFrame) return;
+		scrollFrame = requestAnimationFrame(() => {
+			scrollFrame = 0;
+			const delta = pendingScroll;
+			pendingScroll = 0;
+			const els = rows();
+			if (!els.length || lyricMode === 'single') return;
+			const { follow, floor, ceil } = layout(els, active, stage.clientHeight, null, holding);
+			manual = Math.max(floor, Math.min(ceil, (manual ?? follow) - delta));
+			rest();
+		});
 	}
 	// back to following after browsing (BROWSE_REST_MS), but never while a finger is still down
 	function rest() {
@@ -738,7 +800,7 @@
 		if (e.pointerId === drag?.id) drag = null;
 	}
 
-	$effect(() => () => { clearTimeout(timer); clearTimeout(modeFadeTimer); clearTimeout(enterTimer); });
+	$effect(() => () => { cancelAnimationFrame(scrollFrame); clearTimeout(timer); clearTimeout(modeFadeTimer); clearTimeout(enterTimer); });
 </script>
 
 {#snippet boxes(text: string, start: number, on: boolean)}

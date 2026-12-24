@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
+	import { fade } from 'svelte/transition';
+	import { prefersReducedMotion } from 'svelte/motion';
 	import AmbientBg from '#lib/ambient-bg.svelte';
 	import DebugPanel from '#lib/DebugPanel.svelte';
 	import SongInfo from '#lib/SongInfo.svelte';
@@ -205,6 +207,11 @@
 			body.classList.remove('lyrics-window-hidden');
 		}
 	});
+	// The lyrics alone hide the moment playback pauses; the rest of the window still waits for the
+	// grace period above. A track change can report a short pause, but there the old lyrics are
+	// leaving anyway, so only the lyrics dipping early cannot make the whole window blink.
+	const lyricsPaused = $derived(server.status === 'open' && server.playbackKnown && server.paused);
+	const DECK_OUT_MS = 380; // a replaced song's lyrics fade out over this long
 	const showRoma = $derived(
 		settings.romanizationMode === 'both' || settings.romanizationMode === 'romanized'
 	);
@@ -267,12 +274,15 @@
 >
 	<DebugPanel />
 
-	<!-- keyed by song: a new song replaces the deck at once. It used to fade out,
-	     but the incoming deck has no lyrics yet, so the fade only showed the
-	     previous song over the new one - the blink on every song change.
+	<!-- keyed by song: the previous song's deck fades out while the new one waits, still unpainted,
+	     for its song info and position. LyricDeck freezes what the leaving deck shows.
 	     An each, not a key block: it keeps one deck per song id -->
 	{#each [server.songId] as id (id)}
-		<div class="deck"> 
+		<div
+			class="deck"
+			class:paused={lyricsPaused}
+			out:fade={{ duration: prefersReducedMotion.current ? 0 : DECK_OUT_MS }}
+		>
 			<LyricDeck
 				live={id === server.songId}
 				songInfoReady={songInfoReady}

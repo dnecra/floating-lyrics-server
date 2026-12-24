@@ -289,6 +289,7 @@ class LyricsConnection {
 		this.#socket = null;
 		socket?.close();
 		this.#sync.onSocketClosed();
+		this.#sync.cancelPending();
 		document.removeEventListener('visibilitychange', this.#wake);
 		this.status = 'closed';
 	}

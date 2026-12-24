@@ -111,8 +111,11 @@ export class LyricsSync {
 	#baseAt = 0;
 	/** An outdated position that came with a pause and was ignored; repeats of it are ignored too. */
 	#stalePause: number | null = null;
+	#forcePosition = false;
 	#fetchKey = '';
 	#fetchId = 0;
+	#fetchController: AbortController | null = null;
+	#candidateController: AbortController | null = null;
 	/** Invalidates an in-flight candidate switch when the song changes. */
 	#candidateId = 0;
 	/** The last lyrics payload, kept so the lines can be rebuilt when the duration turns up late. */
@@ -153,6 +156,7 @@ export class LyricsSync {
 		if (changed) {
 			this.lastSongChangeAt = performance.now();
 			this.#baseAt = 0; // no drift across songs
+			this.#forcePosition = true;
 			this.#stalePause = null;
 			this.#options.onFetch?.('not requested');
 			this.#log(`song ${videoId}`);
@@ -161,6 +165,7 @@ export class LyricsSync {
 			this.state = 'loading';
 			this.#fetchKey = '';
 			this.#fetchId++; // invalidate any in-flight request for the previous song
+			this.#abortRequests();
 			this.#candidateId++;
 			this.#dropLyricsSource();
 			this.#setFetchInfo({ ...EMPTY_FETCH_INFO, revision: this.fetchInfo.revision + 1 });
@@ -258,6 +263,8 @@ export class LyricsSync {
 		const key = JSON.stringify([videoId, artist, title, song.album ?? '', song.songDuration ?? 0]);
 		if (key === this.#fetchKey) return;
 		this.#fetchKey = key;
+		this.#fetchController?.abort();
+		const controller = this.#fetchController = new AbortController();
 		const request = ++this.#fetchId;
 		this.state = 'loading';
 
@@ -280,8 +287,8 @@ export class LyricsSync {
 		this.#options.onFetch?.('pending');
 		this.#setFetchInfo({ state: 'pending', http: '', ms: null, provider: this.fetchInfo.provider });
 		try {
-			const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
-			if (request !== this.#fetchId) return;
+			const response = await fetch(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) });
+			if (request !== this.#fetchId || controller.signal.aborted) return;
 			const elapsed = Math.round(performance.now() - started);
 			const status = `HTTP ${response.status}, ${elapsed} ms`;
 			this.#options.onFetch?.(status);
@@ -300,7 +307,7 @@ export class LyricsSync {
 				cached?: boolean;
 				provider?: string;
 			};
-			if (request !== this.#fetchId) return;
+			if (request !== this.#fetchId || controller.signal.aborted) return;
 			this.#setFetchInfo({
 				state: 'done',
 				cached: typeof payload?.cached === 'boolean' ? payload.cached : null,
@@ -309,7 +316,7 @@ export class LyricsSync {
 			if (payload?.success && payload.data) this.setLyrics(payload.data);
 			else this.state = this.lines.length ? 'ready' : 'missing';
 		} catch (error) {
-			if (request !== this.#fetchId) return;
+			if (request !== this.#fetchId || controller.signal.aborted) return;
 			this.#options.onFetch?.(`failed: ${error}`);
 			this.#log(`lyrics failed: ${error}`);
 			this.#setFetchInfo({ state: 'failed' });
@@ -329,6 +336,8 @@ export class LyricsSync {
 		const total = this.fetchInfo.totalCandidates;
 		const offset =
 			total != null && total > 0 ? ((this.fetchInfo.candidateOffset ?? -1) + 1) % total : 0;
+		this.#candidateController?.abort();
+		const controller = this.#candidateController = new AbortController();
 		const request = ++this.#candidateId;
 		const base =
 			this.#options.baseUrl?.() ??
@@ -350,8 +359,8 @@ export class LyricsSync {
 		this.#setFetchInfo({ state: 'pending', http: '', ms: null, candidatePending: true });
 		this.#options.onFetch?.(`candidate ${offset + 1} pending`);
 		try {
-			const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
-			if (request !== this.#candidateId) return;
+			const response = await fetch(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) });
+			if (request !== this.#candidateId || controller.signal.aborted) return;
 			const elapsed = Math.round(performance.now() - started);
 			this.#options.onFetch?.(`candidate HTTP ${response.status}, ${elapsed} ms`);
 			this.#log(`candidate HTTP ${response.status}`);
@@ -364,7 +373,7 @@ export class LyricsSync {
 				matchedCandidate?: string | null;
 				error?: string;
 			} | null;
-			if (request !== this.#candidateId) return;
+			if (request !== this.#candidateId || controller.signal.aborted) return;
 			const ok = response.ok && payload?.success === true;
 			this.#setFetchInfo({
 				state: ok ? 'done' : 'failed',
@@ -379,7 +388,7 @@ export class LyricsSync {
 			});
 			if (ok && payload?.data) this.setLyrics(payload.data);
 		} catch (error) {
-			if (request !== this.#candidateId) return;
+			if (request !== this.#candidateId || controller.signal.aborted) return;
 			this.#options.onFetch?.(`candidate failed: ${error}`);
 			this.#log(`candidate failed: ${error}`);
 			this.#setFetchInfo({ state: 'failed', candidatePending: false });
@@ -400,6 +409,12 @@ export class LyricsSync {
 			this.#fetchKey = '';
 			void this.fetchLyrics(song);
 		}, delay);
+	}
+
+	/** Cancels transport as well as invalidating its results. */
+	#abortRequests(): void {
+		this.#fetchController?.abort(); this.#candidateController?.abort();
+		this.#fetchController = this.#candidateController = null;
 	}
 
 	/** Forgets the current lyrics payload and any pending retry. */
@@ -443,8 +458,22 @@ export class LyricsSync {
 		this.state = 'idle';
 		this.#fetchKey = '';
 		this.#fetchId++;
+		this.#candidateId++;
+		this.#abortRequests();
 		this.#dropLyricsSource();
 		this.#awaitPosition();
+	}
+
+	/** Explicit page teardown: cancel transport and timers, unlike a transient socket close. */
+	cancelPending(): void {
+		this.#fetchId++;
+		this.#candidateId++;
+		this.#abortRequests();
+		this.#fetchKey = '';
+		clearTimeout(this.#retryTimer);
+		clearTimeout(this.#settleTimer);
+		this.#retryTimer = this.#settleTimer = undefined;
+		this.#setFetchInfo({ candidatePending: false });
 	}
 
 	/** Called when the socket closes: freeze the clock and show the paused state. */
@@ -479,7 +508,10 @@ export class LyricsSync {
 		// positive drift: our clock was ahead of the server sample
 		const drift = this.#baseAt ? Math.round((this.#estimate(performance.now()) - next) * 1000) : null;
 		this.#options.onSample?.(sampledAtMs > 0 ? Math.round(Date.now() - sampledAtMs) : null, drift);
-		if (drift !== null && Math.abs(drift) > 1000) this.#log(`jump ${drift} ms (seek or drift)`);
+		if (drift !== null && Math.abs(drift) > 1000) {
+			this.#forcePosition = true;
+			this.#log(`jump ${drift} ms (seek or drift)`);
+		}
 		this.#baseElapsed = next;
 		this.#baseAt = performance.now();
 		this.elapsed = this.#baseElapsed;
@@ -529,7 +561,8 @@ export class LyricsSync {
 	}
 
 	#syncActive(seconds: number): void {
-		const index = resolveActive(this.lines, this.active, seconds * 1000);
+		const index = resolveActive(this.lines, this.#forcePosition ? -1 : this.active, seconds * 1000);
+		this.#forcePosition = false;
 		if (index !== this.active) this.active = index;
 	}
 

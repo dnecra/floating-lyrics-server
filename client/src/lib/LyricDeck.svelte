@@ -7,13 +7,18 @@
 		live: boolean;
 		desktop: boolean;
 	};
-	let { live, desktop, lines, active, elapsed = 0, ...rest }: Props = $props();
+	let { live, desktop, lines, active, elapsed = 0, songInfoReady, positionReady, ...rest }: Props = $props();
 
 	let held = $state.raw(untrack(() => lines));
 	let heldActive = $state.raw(untrack(() => active));
 	let heldElapsed = $state.raw(untrack(() => elapsed));
+	// held too: both turn false for the *next* song, which would blank a deck that is fading out
+	let heldInfoReady = $state.raw(untrack(() => songInfoReady));
+	let heldPositionReady = $state.raw(untrack(() => positionReady));
 	$effect.pre(() => {
 		if (!live) return;
+		heldInfoReady = songInfoReady;
+		heldPositionReady = positionReady;
 		held = lines;
 		heldActive = active;
 		heldElapsed = elapsed;
@@ -26,4 +31,4 @@
 	);
 </script>
 
-<Lyrics {...rest} lines={held} active={heldActive} elapsed={heldElapsed} {cutoff} />
+<Lyrics {...rest} songInfoReady={heldInfoReady} positionReady={heldPositionReady} lines={held} active={heldActive} elapsed={heldElapsed} {cutoff} />

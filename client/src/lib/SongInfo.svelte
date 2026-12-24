@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
+	import { cubicIn, cubicOut } from 'svelte/easing';
 	import { fly } from 'svelte/transition';
 	import { asset } from '$app/paths';
 	import { server } from './connection.svelte.ts';
@@ -12,12 +13,17 @@
 	// The card is a plain view of `server.presented`, which the connection publishes only once a
 	// song has settled. A new `card` number slides the old card down, then the new one up.
 	// Svelte runs both transitions, so there is no animation state to manage here.
-	const OUT_MS = 200;
-	const IN_MS = 260;
+	const OUT_MS = 380;
+	const IN_MS = 520;
+	const SLIDE_PX = 14;
 	const slide = $derived(
 		prefersReducedMotion.current
 			? { out: { duration: 0 }, in: { duration: 0 } }
-			: { out: { y: 10, duration: OUT_MS }, in: { y: 10, duration: IN_MS, delay: OUT_MS } }
+			: {
+					// the old card picks up speed as it leaves, the new one slows down as it lands
+					out: { y: SLIDE_PX, duration: OUT_MS, easing: cubicIn },
+					in: { y: SLIDE_PX, duration: IN_MS, delay: OUT_MS, easing: cubicOut }
+				}
 	);
 	let failedCover = $state(''); // a cover the <img> itself could not show
 

@@ -93,7 +93,7 @@
 	const REACH = 24; // px of slack around the region
 	function overRegion(e: PointerEvent): boolean {
 		if (e.target instanceof Element && e.target.closest('.ctl-item, .edge, .font-rail')) return true;
-		const region = [...document.querySelectorAll<HTMLElement>('.lyric-region')].at(-1);
+		const region = document.querySelector<HTMLElement>('.deck:not([inert]) .lyric-region');
 		const box = region?.getBoundingClientRect();
 		let area: { left: number; right: number; top: number; bottom: number };
 		if (box && region?.childElementCount) {
