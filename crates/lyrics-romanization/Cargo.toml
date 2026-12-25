@@ -1,9 +1,9 @@
 [package]
 name = "lyrics-romanization"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "MIT"
-rust-version = "1.80"
+rust-version = "1.85"
 description = "Language detection and Japanese/Chinese/Korean romanization"
 
 # All engines are on by default: the two apps that consume this crate must not
@@ -19,8 +19,6 @@ detect = ["dep:lingua"]
 
 [dependencies]
 lyrics-core = { path = "../lyrics-core" }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
 lindera = { version = "7.4", optional = true, default-features = false }
 pinyin = { version = "0.11", optional = true }

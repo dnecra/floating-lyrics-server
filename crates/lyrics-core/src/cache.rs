@@ -58,7 +58,13 @@ pub fn now_ms() -> i64 {
 }
 
 fn number(value: f64) -> Value {
-    crate::js::js_number_to_json(value)
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < (i64::MAX as f64) {
+        Value::Number(serde_json::Number::from(value as i64))
+    } else {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    }
 }
 
 /// Counter for unique temp-file names, so concurrent writers of the same
@@ -286,11 +292,7 @@ impl LyricsCache {
         // Legacy single-file cache, migrated on first hit. It is parsed once;
         // later misses never touch the file again.
         let legacy_entry = self.legacy_entries().await.get(video_id)?.clone();
-        if !legacy_entry
-            .get("timestamp")
-            .map(crate::js::js_truthy)
-            .unwrap_or(false)
-        {
+        if !crate::text::value_present(legacy_entry.get("timestamp")) {
             return None;
         }
         let entry = Arc::new(Self::sanitized_entry(&legacy_entry));
@@ -302,7 +304,7 @@ impl LyricsCache {
     async fn load_file(&self, video_id: &str, path: &Path) -> Option<Arc<Value>> {
         let raw = tokio::fs::read_to_string(path).await.ok()?;
         let entry: Value = serde_json::from_str(&raw).ok()?;
-        if !entry.get("timestamp").map(crate::js::js_truthy).unwrap_or(false) {
+        if !crate::text::value_present(entry.get("timestamp")) {
             return None;
         }
         let entry = Arc::new(Self::sanitized_entry(&entry));

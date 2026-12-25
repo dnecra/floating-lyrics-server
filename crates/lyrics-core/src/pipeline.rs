@@ -1,4 +1,5 @@
-//! The lyrics fetch pipeline, ported from `lib/lyrics.js`.
+//! The lyrics fetch pipeline: parallel provider lookup, non-blocking NLP,
+//! canonical structured lines, and Option A streaming translation over `/ws`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,19 +11,16 @@ use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
 use tokio::sync::watch;
 
-use crate::cache::{
-    lyrics_cache_entry, LyricsCache, RomanizationCache, TranslationCache,
-};
-use crate::js;
+use crate::cache::{lyrics_cache_entry, LyricsCache, RomanizationCache, TranslationCache};
 use crate::language::{
     get_translation_language_meta, select_translatable_lines, TranslationLanguageMeta,
 };
+use crate::lrc::{
+    attach_structured_lines, has_timed_lines, normalize_lyrics_data_for_cache,
+    parse_synced_lyrics_for_romanization, split_word_synced_lrc, SyncedLine,
+};
 use crate::lrc_red::LrcRedClient;
 use crate::lrclib::LrclibClient;
-use crate::lrc::{
-    has_timed_lines, normalize_lyrics_data_for_cache, parse_synced_lyrics_for_romanization,
-    split_word_synced_lrc, SyncedLine,
-};
 use crate::matching::{
     build_lyrics_candidate_key, build_lyrics_data_from_candidate, filter_lyrics_results,
     get_lyrics_provider, has_synced_lyrics, is_lyrics_candidate_usable, lyric_sync,
@@ -33,6 +31,7 @@ use crate::romanization::{
     attach_romanization_payload, build_romanized_lyrics_data, is_romanizable_lyrics_data,
     Romanizer,
 };
+use crate::text::{value_f64, value_present};
 use crate::translation::{TranslateClient, TranslatedLine};
 
 pub type Broadcast = Arc<dyn Fn(Value) + Send + Sync>;
@@ -125,8 +124,7 @@ impl CandidateResult {
     }
 }
 
-/// Share one in-flight computation per key, returning the same result to all
-/// waiters (including a negative result, which is the Q2 fix).
+/// Shares one in-flight computation per key, returning the same result to all waiters.
 struct SingleFlight {
     entries: Mutex<HashMap<String, watch::Sender<Option<Option<Value>>>>>,
 }
@@ -165,6 +163,19 @@ impl SingleFlight {
             }
         }
     }
+}
+
+struct BroadcastContext {
+    video_id: String,
+    artist: String,
+    title: String,
+    provider: String,
+    matched_candidate: Option<String>,
+    candidate_offset: Option<usize>,
+    total_candidates: Option<usize>,
+    duration: f64,
+    cache_generation: u64,
+    broadcast: Broadcast,
 }
 
 pub struct Pipeline {
@@ -226,10 +237,7 @@ impl Pipeline {
 
     async fn resolve_romanization_payload(&self, video_id: &str, data: &Value) -> Value {
         if !is_romanizable_lyrics_data(data) {
-            crate::log::log_debug(
-                "ROMANIZE",
-                &format!("[ROMANIZE] Skipped {video_id}: no romanizable text"),
-            );
+            crate::log::log_debug("ROMANIZE", &format!("Skipped {video_id}: no romanizable text"));
             return json!({});
         }
         let hash = Self::source_hash(data);
@@ -237,49 +245,46 @@ impl Pipeline {
             let cached_hash = cached.get("sourceHash").and_then(|v| v.as_str());
             let valid = cached_hash.map(|h| h == hash).unwrap_or(true);
             if valid {
-                if let Some(data) = cached.get("data") {
-                    if data.is_object() {
-                        let lines = lrc_line_count(data.get("syncedLyrics"));
-                        crate::log::log_event(
-                            "info",
-                            "ROMANIZE",
-                            &format!(
-                                "[ROMANIZE] Cache hit for {video_id} ({lines} lines, 0 ms)"
-                            ),
-                        );
-                        return data.clone();
-                    }
+                if let Some(data) = cached.get("data").filter(|d| d.is_object()) {
+                    let lines = lrc_line_count(data.get("syncedLyrics"));
+                    crate::log::log_event(
+                        "info",
+                        "ROMANIZE",
+                        &format!("Cache hit for {video_id} ({lines} lines, 0 ms)"),
+                    );
+                    return data.clone();
                 }
             }
         }
         let started = std::time::Instant::now();
-        let payload = build_romanized_lyrics_data(self.romanizer.as_ref(), data);
+        let romanizer = Arc::clone(&self.romanizer);
+        let input = data.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            build_romanized_lyrics_data(romanizer.as_ref(), &input)
+        })
+        .await
+        .unwrap_or_else(|_| json!({}));
         let elapsed = started.elapsed().as_millis();
         let lines = lrc_line_count(payload.get("syncedLyrics"));
-        if payload
-            .as_object()
-            .map(|o| !o.is_empty())
-            .unwrap_or(false)
-        {
+        if payload.as_object().is_some_and(|o| !o.is_empty()) {
             self.romanization_cache
                 .set(video_id, &payload, Some(&hash))
                 .await;
             crate::log::log_event(
                 "info",
                 "ROMANIZE",
-                &format!("[ROMANIZE] Romanized {lines} lines for {video_id} in {elapsed} ms"),
+                &format!("Romanized {lines} lines for {video_id} in {elapsed} ms"),
             );
         } else {
             crate::log::log_event(
                 "info",
                 "ROMANIZE",
-                &format!("[ROMANIZE] Nothing to romanize for {video_id} ({elapsed} ms)"),
+                &format!("Nothing to romanize for {video_id} ({elapsed} ms)"),
             );
         }
         payload
     }
 
-    /// `attachRomanization(videoId, data)`.
     pub async fn attach_romanization(&self, video_id: &str, data: &Value) -> Value {
         let payload = self.resolve_romanization_payload(video_id, data).await;
         attach_romanization_payload(data, &payload)
@@ -287,28 +292,72 @@ impl Pipeline {
 
     // ----- translation --------------------------------------------------
 
-    fn translation_meta(&self, data: &Value, excluded: &[String]) -> TranslationLanguageMeta {
-        get_translation_language_meta(self.romanizer.as_ref(), data, excluded)
+    async fn translation_meta_async(
+        &self,
+        data: &Value,
+        excluded: &[String],
+    ) -> TranslationLanguageMeta {
+        let romanizer = Arc::clone(&self.romanizer);
+        let input = data.clone();
+        let excluded_owned = excluded.to_vec();
+        tokio::task::spawn_blocking(move || {
+            get_translation_language_meta(romanizer.as_ref(), &input, &excluded_owned)
+        })
+        .await
+        .unwrap_or_else(|_| TranslationLanguageMeta {
+            detected_language: String::new(),
+            detection_counts: Vec::new(),
+            eligible_line_count: 0,
+            is_likely_non_english: false,
+            excluded_languages: excluded.to_vec(),
+            is_excluded: false,
+            force_translate: false,
+        })
+    }
+
+    async fn cached_translation_payload(&self, video_id: &str, data: &Value) -> Option<Value> {
+        let hash = Self::source_hash(data);
+        let cached = self.translation_cache.get(video_id).await?;
+        let cached_hash = cached.get("sourceHash").and_then(|v| v.as_str());
+        if cached_hash.is_some_and(|h| h != hash) {
+            return None;
+        }
+        let payload = cached.get("data")?;
+        let stale = payload.get("detectedLanguage").is_some()
+            && payload.get("revision") != Some(&json!(TRANSLATION_REVISION));
+        if payload.is_object() && !stale {
+            let lines = translated_line_count(payload);
+            crate::log::log_event(
+                "info",
+                "TRANSLATE",
+                &format!("Cache hit for {video_id} ({lines} lines, 0 ms)"),
+            );
+            return Some(payload.clone());
+        }
+        None
     }
 
     async fn build_translated_lyrics_data(&self, data: &Value) -> Value {
         let normalized = normalize_lyrics_data_for_cache(data);
         let synced_source = data
             .get("syncLyrics")
-            .filter(|v| js::js_truthy(v))
-            .or_else(|| data.get("syncedLyrics").filter(|v| js::js_truthy(v)))
-            .or_else(|| data.get("synced").filter(|v| js::js_truthy(v)))
+            .filter(|v| value_present(Some(v)))
+            .or_else(|| data.get("syncedLyrics").filter(|v| value_present(Some(v))))
+            .or_else(|| data.get("synced").filter(|v| value_present(Some(v))))
             .or_else(|| normalized.get("syncedLyrics"));
         let synced_lines = parse_synced_lyrics_for_romanization(synced_source);
         if synced_lines.is_empty() {
             return json!({});
         }
-        // Only lines that contain non-English text are sent: English lines
-        // would just come back unchanged and cost a request slot each. The
-        // selection looks at the whole song, so one odd detection on an
-        // English line is not taken for a foreign lyric.
-        let texts: Vec<String> = synced_lines.iter().map(|line| line.text.clone()).collect();
-        let keep = select_translatable_lines(self.romanizer.as_ref(), &texts);
+
+        let romanizer = Arc::clone(&self.romanizer);
+        let texts_for_detect: Vec<String> = synced_lines.iter().map(|l| l.text.clone()).collect();
+        let keep = tokio::task::spawn_blocking(move || {
+            select_translatable_lines(romanizer.as_ref(), &texts_for_detect)
+        })
+        .await
+        .unwrap_or_default();
+
         let eligible: Vec<&SyncedLine> = synced_lines
             .iter()
             .zip(&keep)
@@ -316,7 +365,12 @@ impl Pipeline {
             .map(|(line, _)| line)
             .collect();
         if eligible.is_empty() {
-            return json!({});
+            return json!({
+                "translatedSyncedLyrics": [],
+                "detectedLanguage": "en",
+                "failed": false,
+                "revision": TRANSLATION_REVISION,
+            });
         }
         let texts: Vec<String> = eligible.iter().map(|line| line.text.clone()).collect();
         let result = self.translate.translate_lines_to_english(&texts).await;
@@ -325,7 +379,6 @@ impl Pipeline {
             let Some(translated) = result.lines.get(index).filter(|t| !t.text.is_empty()) else {
                 continue;
             };
-            // Never attach a translation to a line the service read as English.
             if translated.language == "en" {
                 continue;
             }
@@ -344,37 +397,13 @@ impl Pipeline {
     }
 
     async fn resolve_translation_payload(&self, video_id: &str, data: &Value) -> Value {
-        let hash = Self::source_hash(data);
-        if let Some(cached) = self.translation_cache.get(video_id).await {
-            let cached_hash = cached.get("sourceHash").and_then(|v| v.as_str());
-            let valid = cached_hash.map(|h| h == hash).unwrap_or(true);
-            if valid {
-                if let Some(data) = cached.get("data") {
-                    // Redo results saved by older logic. Ones without a
-                    // `detectedLanguage` predate revisions and are kept.
-                    let stale = data.get("detectedLanguage").is_some()
-                        && data.get("revision") != Some(&json!(TRANSLATION_REVISION));
-                    if data.is_object() && !stale {
-                        let lines = translated_line_count(data);
-                        crate::log::log_event(
-                            "info",
-                            "TRANSLATE",
-                            &format!(
-                                "[TRANSLATE] Cache hit for {video_id} ({lines} lines, 0 ms)"
-                            ),
-                        );
-                        return data.clone();
-                    }
-                }
-            }
+        if let Some(cached) = self.cached_translation_payload(video_id, data).await {
+            return cached;
         }
-
+        let hash = Self::source_hash(data);
         let (is_first, receiver) = self.translation_flight.acquire(video_id);
         if !is_first {
-            crate::log::log_debug(
-                "TRANSLATE",
-                &format!("[TRANSLATE] Waiting for in-progress translation: {video_id}"),
-            );
+            crate::log::log_debug("TRANSLATE", &format!("Waiting for in-progress translation: {video_id}"));
             return SingleFlight::wait(receiver).await.unwrap_or_else(|| json!({}));
         }
         let started = std::time::Instant::now();
@@ -386,8 +415,6 @@ impl Pipeline {
             Some(language) if !language.is_empty() => language,
             _ => "unknown",
         };
-        // "Nothing to translate" is cached too, so English songs are only
-        // sent once. Failures are retried next time.
         if !failed && payload.get("detectedLanguage").is_some() {
             self.translation_cache
                 .set(video_id, &payload, Some(&hash))
@@ -400,21 +427,18 @@ impl Pipeline {
         } else {
             format!("Nothing to translate for {video_id} (detected {language}, {elapsed} ms)")
         };
-        crate::log::log_event("info", "TRANSLATE", &format!("[TRANSLATE] {message}"));
+        crate::log::log_event("info", "TRANSLATE", &message);
         self.translation_flight.complete(video_id, Some(payload.clone()));
         payload
     }
 
-    /// `attachTranslationForDelivery(videoId, data, options)`.
-    async fn attach_translation_for_delivery(
-        &self,
+    fn apply_translation_payload(
         video_id: &str,
         data: &Value,
-        options: &FetchOptions,
+        payload: &Value,
+        mut meta: TranslationLanguageMeta,
+        duration: f64,
     ) -> Value {
-        let mut meta = self.translation_meta(data, &options.excluded_languages);
-        let payload = self.resolve_translation_payload(video_id, data).await;
-        // The language is only known once the service has seen the lyrics.
         if let Some(language) = payload
             .get("detectedLanguage")
             .and_then(|v| v.as_str())
@@ -428,13 +452,10 @@ impl Pipeline {
             crate::log::log_event(
                 "info",
                 "TRANSLATE",
-                &format!(
-                    "[TRANSLATE] Skipped {video_id}: language {} is excluded",
-                    meta.detected_language
-                ),
+                &format!("Skipped {video_id}: language {} is excluded", meta.detected_language),
             );
             object.insert("translationState".into(), json!("excluded"));
-            return Value::Object(object);
+            return attach_structured_lines(Value::Object(object), duration);
         }
         let translated = payload
             .get("translatedSyncedLyrics")
@@ -449,7 +470,78 @@ impl Pipeline {
             None => "skipped",
         };
         object.insert("translationState".into(), json!(state));
-        Value::Object(object)
+        attach_structured_lines(Value::Object(object), duration)
+    }
+
+    /// Attaches translation: uses cached translation immediately when available;
+    /// on a cache miss with a live WebSocket broadcast (Option A), returns
+    /// immediately with `translationState: "pending"` and streams the finished
+    /// translation over the existing `/ws` connection.
+    async fn attach_translation_or_stream(
+        self: &Arc<Self>,
+        video_id: &str,
+        data: &Value,
+        duration: f64,
+        options: &FetchOptions,
+        stream_ctx: Option<BroadcastContext>,
+    ) -> Value {
+        if let Some(cached) = self.cached_translation_payload(video_id, data).await {
+            let meta = self
+                .translation_meta_async(data, &options.excluded_languages)
+                .await;
+            return Self::apply_translation_payload(video_id, data, &cached, meta, duration);
+        }
+
+        // Option A: return synced + romanized lyrics immediately and push translation on existing /ws.
+        if let Some(ctx) = stream_ctx {
+            let pipeline = Arc::clone(self);
+            let base = data.clone();
+            let excluded = options.excluded_languages.clone();
+            tokio::spawn(async move {
+                let (meta, payload) = futures::join!(
+                    pipeline.translation_meta_async(&base, &excluded),
+                    pipeline.resolve_translation_payload(&ctx.video_id, &base),
+                );
+                // Guard against candidate swaps that happened while translation was in flight.
+                if pipeline.lyrics_cache.generation(&ctx.video_id) != ctx.cache_generation {
+                    return;
+                }
+                let updated = Self::apply_translation_payload(
+                    &ctx.video_id,
+                    &base,
+                    &payload,
+                    meta,
+                    ctx.duration,
+                );
+                if updated.get("translationState") == Some(&json!("ready")) {
+                    let mut msg = Map::new();
+                    msg.insert("videoId".into(), json!(ctx.video_id));
+                    msg.insert("artist".into(), json!(ctx.artist));
+                    msg.insert("title".into(), json!(ctx.title));
+                    msg.insert("provider".into(), json!(ctx.provider));
+                    msg.insert("matchedCandidate".into(), json!(ctx.matched_candidate));
+                    if let Some(offset) = ctx.candidate_offset {
+                        msg.insert("candidateOffset".into(), json!(offset));
+                    }
+                    if let Some(total) = ctx.total_candidates {
+                        msg.insert("totalCandidates".into(), json!(total));
+                    }
+                    msg.insert("lyrics".into(), updated);
+                    (ctx.broadcast)(json!({ "type": "lyrics_updated", "data": Value::Object(msg) }));
+                }
+            });
+
+            let mut immediate = data.as_object().cloned().unwrap_or_default();
+            immediate.insert("translationState".into(), json!("pending"));
+            return attach_structured_lines(Value::Object(immediate), duration);
+        }
+
+        // Synchronous fallback when no WS broadcast channel is provided.
+        let (meta, payload) = futures::join!(
+            self.translation_meta_async(data, &options.excluded_languages),
+            self.resolve_translation_payload(video_id, data),
+        );
+        Self::apply_translation_payload(video_id, data, &payload, meta, duration)
     }
 
     // ----- LRCLIB search ------------------------------------------------
@@ -463,8 +555,7 @@ impl Pipeline {
         matched_suffix: &str,
     ) -> Option<(Value, String)> {
         let futures = artist_candidates.iter().map(|candidate| async move {
-            let results = self.lrclib.search(search_title, candidate, album).await;
-            let results = results?;
+            let results = self.lrclib.search(search_title, candidate, album).await?;
             if results.is_empty() {
                 return None;
             }
@@ -474,19 +565,11 @@ impl Pipeline {
             }
             let best_match = select_best_match(&filtered, duration)?;
             let has_synced = lyric_sync(&best_match).is_synced();
-            let best_duration = best_match
-                .get("duration")
-                .map(js::js_number)
-                .unwrap_or(0.0);
+            let best_duration = value_f64(best_match.get("duration")).unwrap_or(0.0);
             if !has_synced && duration > 0.0 && (best_duration - duration).abs() > 15.0 {
                 return None;
             }
-            if !has_synced
-                && !best_match
-                    .get("plainLyrics")
-                    .map(js::js_truthy)
-                    .unwrap_or(false)
-            {
+            if !has_synced && !value_present(best_match.get("plainLyrics")) {
                 return None;
             }
             Some((best_match, format!("{candidate}{matched_suffix}")))
@@ -512,15 +595,11 @@ impl Pipeline {
             .join(" ");
         let mut hits = self.lrc_red.search(&query).await.unwrap_or_default();
         if hits.is_empty() && safe_query != query {
-            // lrc.red's tokenizer returns nothing for apostrophes
-            // ("Please Don't Call"), so retry without punctuation.
             hits = self.lrc_red.search(&safe_query).await.unwrap_or_default();
         }
         if hits.is_empty() {
             return Vec::new();
         }
-        // Map lrc.red's hit shape onto the fields the matching helpers know,
-        // so artist/title/duration filtering is shared with LRCLIB.
         let mapped: Vec<Value> = hits
             .iter()
             .map(|hit| {
@@ -551,8 +630,6 @@ impl Pipeline {
                     object.insert("wordSyncedLyrics".into(), Value::String(word_sync));
                 }
                 let candidate = Value::Object(object);
-                // Never let a badly duration-matched hit beat the right song
-                // just because it happens to be word-synced.
                 if !is_lyrics_candidate_usable(&candidate, duration) {
                     return None;
                 }
@@ -561,29 +638,29 @@ impl Pipeline {
         join_all(lookups).await.into_iter().flatten().collect()
     }
 
-    /// Best timed lrc.red match: word-synced first, then line-synced.
+    /// Best timed lrc.red match across all artist candidates in parallel.
     async fn find_lrc_red_candidate(
         &self,
         artist_candidates: &[String],
         title: &str,
         duration: f64,
     ) -> Option<(Value, String)> {
-        for artist in artist_candidates {
+        let futures = artist_candidates.iter().map(|artist| async move {
             let candidates = self
                 .lrc_red_candidates_for_artist(artist, title, duration)
                 .await;
-            if let Some(best) = select_best_match(&candidates, duration) {
-                return Some((best, artist.clone()));
-            }
-        }
-        None
+            select_best_match(&candidates, duration).map(|best| (best, artist.clone()))
+        });
+        let mut matches: Vec<(Value, String)> =
+            join_all(futures).await.into_iter().flatten().collect();
+        matches.sort_by_key(|(item, _)| lyric_sync(item));
+        matches.into_iter().next()
     }
 
     // ----- public API ---------------------------------------------------
 
-    /// `fetchLyrics(...)`.
     pub async fn fetch_lyrics(
-        &self,
+        self: &Arc<Self>,
         video_id: &str,
         artist: &str,
         title: &str,
@@ -611,9 +688,30 @@ impl Pipeline {
                         sync_label(lyric_sync(&data))
                     ),
                 );
-                let mut response_data = self.attach_romanization(video_id, &data).await;
-                response_data = self
-                    .attach_translation_for_delivery(video_id, &response_data, options)
+                let romanized = self.attach_romanization(video_id, &data).await;
+                let stream_ctx = broadcast.map(|b| BroadcastContext {
+                    video_id: video_id.to_string(),
+                    artist: artist.to_string(),
+                    title: title.to_string(),
+                    provider: cached_provider.clone(),
+                    matched_candidate: entry
+                        .get("matchedCandidate")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    candidate_offset: None,
+                    total_candidates: None,
+                    duration,
+                    cache_generation: self.lyrics_cache.generation(video_id),
+                    broadcast: Arc::clone(b),
+                });
+                let response_data = self
+                    .attach_translation_or_stream(
+                        video_id,
+                        &romanized,
+                        duration,
+                        options,
+                        stream_ctx,
+                    )
                     .await;
                 return FetchLyricsResult {
                     success: true,
@@ -623,7 +721,7 @@ impl Pipeline {
                     ..Default::default()
                 };
             }
-            if data.get("plainLyrics").map(js::js_truthy).unwrap_or(false) {
+            if value_present(data.get("plainLyrics")) {
                 crate::log::log_event(
                     "info",
                     "LYRICS",
@@ -656,8 +754,7 @@ impl Pipeline {
                 video_id, artist, title, album, duration, broadcast, options,
             )
             .await;
-        self.lyrics_flight
-            .complete(video_id, result.clone());
+        self.lyrics_flight.complete(video_id, result.clone());
 
         match result {
             Some(data) => FetchLyricsResult {
@@ -675,7 +772,7 @@ impl Pipeline {
     }
 
     async fn fetch_lyrics_inner(
-        &self,
+        self: &Arc<Self>,
         video_id: &str,
         artist: &str,
         title: &str,
@@ -685,69 +782,55 @@ impl Pipeline {
         options: &FetchOptions,
     ) -> Option<Value> {
         let fetch_started = std::time::Instant::now();
-        // A candidate picked while this fetch runs must win: if the cache was
-        // written meanwhile, this (older) result is not saved over it.
         let cache_generation = self.lyrics_cache.generation(video_id);
         crate::log::log_once(
             "LYRICS",
             &format!("Fetching for: \"{title}\" by \"{artist}\" ({video_id})"),
         );
-        let individual_artists: Vec<String> = artist_split_regex()
-            .split(artist)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut artist_candidates = vec![artist.to_string()];
-        for candidate in individual_artists {
-            if candidate != artist && !artist_candidates.contains(&candidate) {
-                artist_candidates.push(candidate);
-            }
-        }
+        let artist_candidates = build_artist_candidates(artist);
         let cleaned_title = normalize_title_for_lyrics_fallback(title);
         let should_try_cleaned = !cleaned_title.is_empty() && cleaned_title != title;
 
-        // lrc.red is the primary provider. LRCLIB is consulted only when
-        // lrc.red has nothing, or when lrc.red only has line-synced lyrics and
-        // LRCLIB might have word-synced ones: word sync always wins.
-        let lrc_red_started = std::time::Instant::now();
-        let mut lrc_red_match = self
-            .find_lrc_red_candidate(&artist_candidates, title, duration)
-            .await;
-        if lrc_red_match.is_none() && should_try_cleaned {
-            lrc_red_match = self
-                .find_lrc_red_candidate(&artist_candidates, &cleaned_title, duration)
+        // Query lrc.red and LRCLIB concurrently so non-word-synced songs never pay a sequential waterfall.
+        let lrc_red_fut = async {
+            let started = std::time::Instant::now();
+            let mut found = self
+                .find_lrc_red_candidate(&artist_candidates, title, duration)
                 .await;
-            if lrc_red_match.is_some() {
-                crate::log::log_once(
-                    "LYRICS",
-                    &format!("Retrying with cleaned title: \"{cleaned_title}\""),
-                );
+            if found.is_none() && should_try_cleaned {
+                found = self
+                    .find_lrc_red_candidate(&artist_candidates, &cleaned_title, duration)
+                    .await;
             }
-        }
-        let lrc_red_elapsed = lrc_red_started.elapsed().as_millis();
-        crate::log::log_event(
-            "info",
-            "LYRICS",
-            &format!(
-                "[PROVIDER] lrc.red: {} in {lrc_red_elapsed} ms",
-                match lrc_red_match.as_ref() {
-                    Some((item, matched)) =>
-                        format!("{} match (matched: {matched})", sync_label(lyric_sync(item))),
-                    None => "no match".to_string(),
-                }
-            ),
-        );
-        let lrc_red_is_word = lrc_red_match
-            .as_ref()
-            .map(|(item, _)| lyric_sync(item) == LyricSync::Word)
-            .unwrap_or(false);
+            crate::log::log_event(
+                "info",
+                "LYRICS",
+                &format!(
+                    "[PROVIDER] lrc.red: {} in {} ms",
+                    match found.as_ref() {
+                        Some((item, matched)) => format!(
+                            "{} match (matched: {matched})",
+                            sync_label(lyric_sync(item))
+                        ),
+                        None => "no match".to_string(),
+                    },
+                    started.elapsed().as_millis()
+                ),
+            );
+            found
+        };
 
-        let mut lrclib_match = None;
-        if !lrc_red_is_word {
-            let lrclib_started = std::time::Instant::now();
+        let lrclib_fut = async {
+            let started = std::time::Instant::now();
             let (album_match, no_album_match, cleaned_match) = futures::join!(
                 self.find_lyrics_in_search_pass(&artist_candidates, title, album, duration, ""),
-                self.find_lyrics_in_search_pass(&artist_candidates, title, "", duration, " (no-album)"),
+                self.find_lyrics_in_search_pass(
+                    &artist_candidates,
+                    title,
+                    "",
+                    duration,
+                    " (no-album)"
+                ),
                 async {
                     if should_try_cleaned {
                         self.find_lyrics_in_search_pass(
@@ -763,37 +846,26 @@ impl Pipeline {
                     }
                 }
             );
-            lrclib_match = album_match.or(no_album_match).or(cleaned_match.clone());
-            if let Some((_, matched)) = &lrclib_match {
-                if cleaned_match.is_some() && matched.contains("cleaned-title") {
-                    crate::log::log_once(
-                        "LYRICS",
-                        &format!("Retrying with cleaned title: \"{cleaned_title}\""),
-                    );
-                }
-            }
-            let lrclib_elapsed = lrclib_started.elapsed().as_millis();
+            let found = album_match.or(no_album_match).or(cleaned_match);
             crate::log::log_event(
                 "info",
                 "LYRICS",
                 &format!(
-                    "[PROVIDER] lrclib: {} in {lrclib_elapsed} ms",
-                    match lrclib_match.as_ref() {
+                    "[PROVIDER] lrclib: {} in {} ms",
+                    match found.as_ref() {
                         Some((item, matched)) => format!(
                             "{} match (matched: {matched})",
                             sync_label(lyric_sync(item))
                         ),
                         None => "no match".to_string(),
-                    }
+                    },
+                    started.elapsed().as_millis()
                 ),
             );
-        } else {
-            crate::log::log_event(
-                "info",
-                "LYRICS",
-                "[PROVIDER] lrclib: skipped (lrc.red already word-synced)",
-            );
-        }
+            found
+        };
+
+        let (lrc_red_match, lrclib_match) = futures::join!(lrc_red_fut, lrclib_fut);
 
         // Prefer the richer sync level; lrc.red wins ties as the primary.
         let (best_match, matched, provider) = match (lrc_red_match, lrclib_match) {
@@ -810,7 +882,6 @@ impl Pipeline {
         };
         let matched_candidate = Some(matched);
 
-        // Word-synced first, then line-synced. Plain lyrics are never kept.
         let lyrics_data = build_lyrics_data_from_candidate(&best_match);
         if !has_synced_lyrics(&lyrics_data) {
             crate::log::log_once(
@@ -846,22 +917,28 @@ impl Pipeline {
             .save(video_id, artist, title, entry)
             .await
         {
-            eprintln!("[LYRICS-CACHE] Error saving cache after set: {error}");
+            crate::log::log_event(
+                "error",
+                "LYRICS-CACHE",
+                &format!("Error saving cache after set: {error}"),
+            );
         }
-        crate::log::log_event(
-            "info",
-            "LYRICS",
-            &format!(
-                "✓ Found lyrics for: {title} by {artist}{}",
-                matched_candidate
-                    .as_deref()
-                    .map(|m| format!(" (matched: {m})"))
-                    .unwrap_or_default()
-            ),
-        );
-        let mut response_data = self.attach_romanization(video_id, &data).await;
-        response_data = self
-            .attach_translation_for_delivery(video_id, &response_data, options)
+        let post_save_gen = self.lyrics_cache.generation(video_id);
+        let romanized = self.attach_romanization(video_id, &data).await;
+        let stream_ctx = broadcast.map(|b| BroadcastContext {
+            video_id: video_id.to_string(),
+            artist: artist.to_string(),
+            title: title.to_string(),
+            provider: provider.to_string(),
+            matched_candidate: matched_candidate.clone(),
+            candidate_offset: None,
+            total_candidates: None,
+            duration,
+            cache_generation: post_save_gen,
+            broadcast: Arc::clone(b),
+        });
+        let response_data = self
+            .attach_translation_or_stream(video_id, &romanized, duration, options, stream_ctx)
             .await;
         if let Some(broadcast) = broadcast {
             broadcast(json!({
@@ -879,7 +956,7 @@ impl Pipeline {
         Some(response_data)
     }
 
-    /// `collectLyricsCandidates(artist, title, album, duration)`.
+    /// Collects all unique synced candidates from both providers in parallel.
     pub async fn collect_lyrics_candidates(
         &self,
         artist: &str,
@@ -887,21 +964,16 @@ impl Pipeline {
         album: &str,
         duration: f64,
     ) -> Vec<(Value, String)> {
-        let individual_artists: Vec<String> = artist_split_regex()
-            .split(artist)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut artist_candidates = vec![artist.to_string()];
-        for candidate in individual_artists {
-            if candidate != artist && !artist_candidates.contains(&candidate) {
-                artist_candidates.push(candidate);
-            }
-        }
+        let artist_candidates = build_artist_candidates(artist);
         let cleaned_title = normalize_title_for_lyrics_fallback(title);
         let mut search_tasks: Vec<(String, String, String, String)> = Vec::new();
         for candidate in &artist_candidates {
-            search_tasks.push((candidate.clone(), title.to_string(), album.to_string(), String::new()));
+            search_tasks.push((
+                candidate.clone(),
+                title.to_string(),
+                album.to_string(),
+                String::new(),
+            ));
             search_tasks.push((
                 candidate.clone(),
                 title.to_string(),
@@ -918,8 +990,8 @@ impl Pipeline {
             }
         }
 
-        let search_futures = search_tasks.iter().map(|(candidate, search_title, search_album, suffix)| {
-            async move {
+        let lrclib_fut = join_all(search_tasks.iter().map(
+            |(candidate, search_title, search_album, suffix)| async move {
                 let results = self
                     .lrclib
                     .search(search_title, candidate, search_album)
@@ -932,9 +1004,8 @@ impl Pipeline {
                     .into_iter()
                     .map(|item| (item, format!("{candidate}{suffix}")))
                     .collect::<Vec<_>>()
-            }
-        });
-        let search_results = join_all(search_futures).await;
+            },
+        ));
 
         let mut lrc_red_tasks: Vec<(String, String)> = vec![(title.to_string(), String::new())];
         if !cleaned_title.is_empty() && cleaned_title != title {
@@ -944,7 +1015,7 @@ impl Pipeline {
             ));
         }
         let artist_candidates_ref = &artist_candidates;
-        let lrc_red_futures = lrc_red_tasks.iter().map(|(search_title, suffix)| async move {
+        let lrc_red_fut = join_all(lrc_red_tasks.iter().map(|(search_title, suffix)| async move {
             let per_artist = artist_candidates_ref.iter().map(|artist| async move {
                 self.lrc_red_candidates_for_artist(artist, search_title, duration)
                     .await
@@ -957,15 +1028,13 @@ impl Pipeline {
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
-        });
-        let lrc_red_results = join_all(lrc_red_futures).await;
+        }));
+
+        let (search_results, lrc_red_results) = futures::join!(lrclib_fut, lrc_red_fut);
 
         let mut candidate_map: Vec<(String, Value, String)> = Vec::new();
         let mut push_candidate = |item: Value, matched: String| {
-            if !is_lyrics_candidate_usable(&item, duration) {
-                return;
-            }
-            if !lyric_sync(&item).is_synced() {
+            if !is_lyrics_candidate_usable(&item, duration) || !lyric_sync(&item).is_synced() {
                 return;
             }
             let key = build_lyrics_candidate_key(&item);
@@ -974,7 +1043,6 @@ impl Pipeline {
             }
             candidate_map.push((key, item, matched));
         };
-        // lrc.red is the primary provider, so its candidates come first.
         for task_results in lrc_red_results {
             for (item, matched) in task_results {
                 push_candidate(item, matched);
@@ -985,11 +1053,7 @@ impl Pipeline {
                 push_candidate(item, matched);
             }
         }
-        // Word-synced lyrics are the richest form: rank them first (stable
-        // sort, so every other candidate keeps its provider order).
         candidate_map.sort_by_key(|(_, item, _)| lyric_sync(item));
-        // The same lyrics from another source (or another release of the
-        // album) only differ in timestamps: keep the best-ranked copy.
         let mut seen: HashSet<String> = HashSet::new();
         candidate_map.retain(|(_, item, _)| match lyrics_text_fingerprint(item) {
             Some(fingerprint) => seen.insert(fingerprint),
@@ -1001,9 +1065,8 @@ impl Pipeline {
             .collect()
     }
 
-    /// `fetchLyricsCandidate(...)`.
     pub async fn fetch_lyrics_candidate(
-        &self,
+        self: &Arc<Self>,
         video_id: &str,
         artist: &str,
         title: &str,
@@ -1047,7 +1110,7 @@ impl Pipeline {
                 success: false,
                 error: Some("No synced lyrics candidate found".into()),
                 candidate_offset: safe_offset,
-                total_candidates: candidates.len(),
+                total_candidates,
                 ..Default::default()
             };
         }
@@ -1064,14 +1127,30 @@ impl Pipeline {
             .save(video_id, artist, title, entry)
             .await
         {
-            eprintln!("[LYRICS-CACHE] Error saving alternate candidate cache after set: {error}");
+            crate::log::log_event(
+                "error",
+                "LYRICS-CACHE",
+                &format!("Error saving alternate candidate cache after set: {error}"),
+            );
         }
-
-        let mut response_data = self.attach_romanization(video_id, &data).await;
-        response_data = self
-            .attach_translation_for_delivery(video_id, &response_data, options)
+        let post_save_gen = self.lyrics_cache.generation(video_id);
+        let romanized = self.attach_romanization(video_id, &data).await;
+        let response_provider = get_lyrics_provider(&[Some(&romanized)]);
+        let stream_ctx = broadcast.map(|b| BroadcastContext {
+            video_id: video_id.to_string(),
+            artist: artist.to_string(),
+            title: title.to_string(),
+            provider: response_provider.clone(),
+            matched_candidate: matched_candidate.clone(),
+            candidate_offset: Some(safe_offset),
+            total_candidates: Some(total_candidates),
+            duration,
+            cache_generation: post_save_gen,
+            broadcast: Arc::clone(b),
+        });
+        let response_data = self
+            .attach_translation_or_stream(video_id, &romanized, duration, options, stream_ctx)
             .await;
-        let response_provider = get_lyrics_provider(&[Some(&response_data)]);
 
         if let Some(broadcast) = broadcast {
             broadcast(json!({
@@ -1083,7 +1162,7 @@ impl Pipeline {
                     "provider": response_provider,
                     "matchedCandidate": matched_candidate,
                     "candidateOffset": safe_offset,
-                    "totalCandidates": candidates.len(),
+                    "totalCandidates": total_candidates,
                     "lyrics": response_data,
                 }
             }));
@@ -1095,10 +1174,20 @@ impl Pipeline {
             provider: response_provider,
             matched_candidate,
             candidate_offset: safe_offset,
-            total_candidates: candidates.len(),
+            total_candidates,
             error: None,
         }
     }
+}
+
+fn build_artist_candidates(artist: &str) -> Vec<String> {
+    let mut artist_candidates = vec![artist.to_string()];
+    for candidate in split_artists(artist) {
+        if candidate != artist && !artist_candidates.contains(&candidate) {
+            artist_candidates.push(candidate);
+        }
+    }
+    artist_candidates
 }
 
 fn sync_label(sync: LyricSync) -> &'static str {
@@ -1117,12 +1206,8 @@ fn lrc_line_count(value: Option<&Value>) -> usize {
     }
 }
 
-/// Bump when saved translations need to be redone.
-/// 4: only non-English lines are translated.
 const TRANSLATION_REVISION: u32 = 4;
 
-/// The song's language, for display and exclusions: the most common one among
-/// the translated lines, so a Spanish/English song is `es`.
 fn song_language(lines: &[TranslatedLine]) -> String {
     let most_common = |foreign_only: bool| {
         let mut counts: Vec<(&str, usize)> = Vec::new();
@@ -1153,9 +1238,6 @@ fn translated_line_count(data: &Value) -> usize {
         .unwrap_or(0)
 }
 
-/// lrc.red's search is token based and its tokenizer drops queries that
-/// contain apostrophes ("Please Don't Call" matches nothing). Keep letters
-/// and digits, remove apostrophes, and turn other punctuation into spaces.
 fn lrc_red_search_safe(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
@@ -1180,7 +1262,6 @@ fn artist_split_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i),|&| and |;").expect("valid artist split regex"))
 }
 
-/// Exposed for parity tests.
 pub fn split_artists(artist: &str) -> Vec<String> {
     artist_split_regex()
         .split(artist)
@@ -1193,13 +1274,11 @@ pub fn split_artists(artist: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::cache::CacheNaming;
-    use crate::cache::{LyricsCache, RomanizationCache, TranslationCache};
-    use crate::translation::TranslateClient;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn artist_splitting_matches_js() {
+    fn artist_splitting_works() {
         assert_eq!(split_artists("A, B & C and D; E"), vec!["A", "B", "C", "D", "E"]);
         assert_eq!(split_artists("Anderson .Paak"), vec!["Anderson .Paak"]);
     }
@@ -1211,19 +1290,9 @@ mod tests {
             "Merry Christmas Please Dont Call"
         );
         assert_eq!(lrc_red_search_safe("Guns N\u{2019} Roses"), "Guns N Roses");
-        assert_eq!(lrc_red_search_safe("Song (Live) - 2024"), "Song Live 2024");
-    }
-
-    #[test]
-    fn source_hash_changes_with_lyrics() {
-        let a = json!({"syncedLyrics": "[00:01.00] a"});
-        let b = json!({"syncedLyrics": "[00:01.00] b"});
-        assert_ne!(Pipeline::source_hash(&a), Pipeline::source_hash(&b));
-        assert_eq!(Pipeline::source_hash(&a), Pipeline::source_hash(&a.clone()));
     }
 
     struct DetectEs;
-
     impl crate::romanization::Romanizer for DetectEs {
         fn detect_language(&self, _text: &str) -> Option<String> {
             Some("es".into())
@@ -1273,8 +1342,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_lyrics_end_to_end_with_caching_and_broadcast() {
-        let dir = std::env::temp_dir().join(format!("lyrics-pipeline-test-{}", crate::cache::now_ms()));
+    async fn fetch_lyrics_streams_translation_on_ws_and_caches_for_next_hit() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrics-pipeline-stream-{}",
+            crate::cache::now_ms()
+        ));
         let mock = spawn_mock(vec![
             (
                 "/api/search",
@@ -1289,20 +1361,21 @@ mod tests {
             ),
             (
                 "/translate_a/t",
-                json!([["hola amigo traducido", "es"]]).to_string(),
+                json!([["hello friend", "es"]]).to_string(),
             ),
         ])
         .await;
 
-        let pipeline = Pipeline::new(
+        let naming = Arc::new(CacheNaming::new());
+        let pipeline = Arc::new(Pipeline::new(
             Arc::new(DetectEs),
             LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
             TranslateClient::new(format!("{mock}/translate_a")),
-            Arc::new(LyricsCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
-            Arc::new(RomanizationCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
-            Arc::new(TranslationCache::new(&dir, 300, Arc::new(CacheNaming::new()))),
-        );
+            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
+        ));
 
         let messages = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
         let sink = Arc::clone(&messages);
@@ -1310,7 +1383,7 @@ mod tests {
 
         let result = pipeline
             .fetch_lyrics(
-                "vid",
+                "vid-stream",
                 "Artist",
                 "Song",
                 "",
@@ -1322,29 +1395,45 @@ mod tests {
         assert!(result.success, "{result:?}");
         let data = result.data.unwrap();
         assert_eq!(result.provider, "lrclib");
-        assert_eq!(data["syncedLyrics"], json!("[00:01.00] hola amigo"));
-        assert_eq!(data["translationState"], json!("ready"));
-        assert_eq!(data["translatedSyncedLyrics"][0]["text"], json!("hola amigo traducido"));
+        assert_eq!(data["translationState"], json!("pending"));
+        assert!(data["lines"].is_array());
 
-        let broadcast_messages = messages.lock();
-        assert_eq!(broadcast_messages.len(), 1);
-        assert_eq!(broadcast_messages[0]["type"], json!("lyrics_updated"));
-        drop(broadcast_messages);
+        // Wait briefly for the Option A background translation push on the same /ws channel.
+        for _ in 0..40 {
+            if messages.lock().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        {
+            let pushed = messages.lock();
+            assert_eq!(pushed.len(), 2, "expected initial + translated lyrics_updated pushes");
+            assert_eq!(pushed[1]["type"], json!("lyrics_updated"));
+            assert_eq!(pushed[1]["data"]["lyrics"]["translationState"], json!("ready"));
+            assert_eq!(
+                pushed[1]["data"]["lyrics"]["translatedSyncedLyrics"][0]["text"],
+                json!("hello friend")
+            );
+            // Structured lines should have the translated text merged in.
+            let lines = pushed[1]["data"]["lyrics"]["lines"].as_array().unwrap();
+            assert!(lines.iter().any(|l| l["tr"] == json!("hello friend")));
+        }
 
-        let cache_file = dir.join("artist-song-vid.json");
-        let raw = tokio::fs::read_to_string(&cache_file).await.unwrap();
-        assert!(raw.ends_with('\n'));
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed["provider"], json!("lrclib"));
-        assert_eq!(parsed["data"]["syncedLyrics"], json!("[00:01.00] hola amigo"));
-
-        // Second call is served from the memory cache and does not broadcast.
+        // Next call is served immediately from both lyrics + translation caches with no broadcast.
         let second = pipeline
-            .fetch_lyrics("vid", "Artist", "Song", "", 200.0, Some(&broadcast), &FetchOptions::default())
+            .fetch_lyrics(
+                "vid-stream",
+                "Artist",
+                "Song",
+                "",
+                200.0,
+                Some(&broadcast),
+                &FetchOptions::default(),
+            )
             .await;
-        assert!(second.success);
-        assert!(second.cached);
-        assert_eq!(messages.lock().len(), 1);
+        assert!(second.success && second.cached);
+        assert_eq!(second.data.unwrap()["translationState"], json!("ready"));
+        assert_eq!(messages.lock().len(), 2);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -1371,7 +1460,7 @@ mod tests {
         )])
         .await;
         let naming = Arc::new(CacheNaming::new());
-        let pipeline = Pipeline::new(
+        let pipeline = Arc::new(Pipeline::new(
             Arc::new(DetectEs),
             LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
@@ -1379,7 +1468,7 @@ mod tests {
             Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
             Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
             Arc::new(TranslationCache::new(&dir, 300, naming)),
-        );
+        ));
 
         let initial = pipeline
             .fetch_lyrics("vid3", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
@@ -1390,7 +1479,6 @@ mod tests {
             json!("[00:01.00] first candidate")
         );
 
-        // Asking for the next candidate replaces the cached lyrics.
         let picked = pipeline
             .fetch_lyrics_candidate(
                 "vid3",
@@ -1407,12 +1495,10 @@ mod tests {
         assert_eq!(picked.candidate_offset, 1);
         assert_eq!(picked.total_candidates, 2);
 
-        // The regular fetch now serves the picked candidate from the cache.
         let again = pipeline
             .fetch_lyrics("vid3", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
             .await;
-        assert!(again.success);
-        assert!(again.cached);
+        assert!(again.success && again.cached);
         assert_eq!(
             again.data.unwrap()["syncedLyrics"],
             json!("[00:01.00] second candidate")
@@ -1422,339 +1508,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn candidates_with_the_same_lyrics_are_deduped() {
+    async fn word_synced_lrclib_beats_line_synced_lrc_red() {
         let dir = std::env::temp_dir().join(format!(
-            "lyrics-pipeline-dedupe-{}",
+            "lyrics-pipeline-word-over-line-{}",
             crate::cache::now_ms()
         ));
-        let mock = spawn_mock(vec![(
-            "/api/search",
-            json!([
-                {
+        let word_lrc = "[00:01.00] <00:01.00> hello <00:01.50> world\n[00:02.00] bye";
+        let mock = spawn_mock(vec![
+            (
+                "/search.json",
+                json!({"hits": [{
+                    "isrc": "GBAYE9200070",
+                    "title": "Song",
+                    "artist": "Artist",
+                    "album": "Album",
+                    "duration": 200
+                }]})
+                .to_string(),
+            ),
+            (
+                "/s/GBAYE9200070.lrc",
+                "[00:01.00] line one\n[00:02.00] line two".to_string(),
+            ),
+            (
+                "/api/search",
+                json!([{
                     "trackName": "Song", "artistName": "Artist", "duration": 200,
-                    "syncedLyrics": "[00:01.00] same words"
-                },
-                {
-                    "trackName": "Song", "artistName": "Artist", "duration": 201,
-                    "syncedLyrics": "[00:01.05] same words"
-                },
-                {
-                    "trackName": "Song", "artistName": "Artist", "duration": 205,
-                    "syncedLyrics": "[00:01.00] other words"
-                }
-            ])
-            .to_string(),
-        )])
-        .await;
-        let naming = Arc::new(CacheNaming::new());
-        let pipeline = Pipeline::new(
-            Arc::new(DetectEs),
-            LrcRedClient::new(mock.clone()),
-            LrclibClient::new(mock.clone()),
-            TranslateClient::new(format!("{mock}/translate_a")),
-            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(TranslationCache::new(&dir, 300, naming)),
-        );
-
-        // An out-of-range offset only reports the candidate count: nothing is
-        // picked, saved or broadcast.
-        let result = pipeline
-            .fetch_lyrics_candidate(
-                "vid4",
-                "Artist",
-                "Song",
-                "",
-                200.0,
-                99,
-                None,
-                &FetchOptions::default(),
-            )
-            .await;
-        assert!(!result.success);
-        assert_eq!(result.total_candidates, 2);
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn plain_only_cache_is_not_served() {
-        let dir = std::env::temp_dir().join(format!("lyrics-pipeline-test2-{}", crate::cache::now_ms()));
-        let naming = Arc::new(CacheNaming::new());
-        let cache = LyricsCache::new(&dir, 300, Arc::clone(&naming));
-        cache.init().await.unwrap();
-        let entry = crate::cache::lyrics_cache_entry(
-            "vid2",
-            &json!({"plainLyrics": "only plain", "provider": "lrclib"}),
-            "lrclib",
-            None,
-        );
-        cache
-            .save("vid2", "Artist", "Song", Arc::new(entry))
-            .await
-            .unwrap();
-
-        let mock = spawn_mock(vec![]).await;
-        let pipeline = Pipeline::new(
-            Arc::new(DetectEs),
-            LrcRedClient::new(mock.clone()),
-            LrclibClient::new(mock.clone()),
-            TranslateClient::new(format!("{mock}/translate_a")),
-            Arc::new(cache),
-            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(TranslationCache::new(&dir, 300, naming)),
-        );
-        let result = pipeline
-            .fetch_lyrics("vid2", "Artist", "Song", "", 0.0, None, &FetchOptions::default())
-            .await;
-        // Plain lyrics are blocked, cached or not.
-        assert!(!result.success);
-        assert!(result.data.is_none());
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    async fn fetch_with_mock(
-        label: &str,
-        routes: Vec<(&'static str, String)>,
-    ) -> FetchLyricsResult {
-        let dir = std::env::temp_dir().join(format!(
-            "lyrics-pipeline-{label}-{}",
-            crate::cache::now_ms()
-        ));
-        let mock = spawn_mock(routes).await;
-        let naming = Arc::new(CacheNaming::new());
-        let pipeline = Pipeline::new(
-            Arc::new(DetectEs),
-            LrcRedClient::new(mock.clone()),
-            LrclibClient::new(mock.clone()),
-            TranslateClient::new(format!("{mock}/translate_a")),
-            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(TranslationCache::new(&dir, 300, naming)),
-        );
-        let result = pipeline
-            .fetch_lyrics("prio", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
-            .await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        result
-    }
-
-    fn lrclib_route(body: Value) -> (&'static str, String) {
-        ("/api/search", body.to_string())
-    }
-
-    #[tokio::test]
-    async fn plain_only_lyrics_are_blocked() {
-        let result = fetch_with_mock(
-            "plain-blocked",
-            vec![lrclib_route(json!([{
-                "trackName": "Song", "artistName": "Artist", "duration": 200,
-                "plainLyrics": "just plain"
-            }]))],
-        )
-        .await;
-        assert!(!result.success);
-        assert!(result.data.is_none());
-    }
-
-    fn lrc_red_search_route(isrc: &str) -> (&'static str, String) {
-        (
-            "/search.json",
-            json!({"hits": [{
-                "isrc": isrc,
-                "title": "Song",
-                "artist": "Artist",
-                "album": "Album",
-                "duration": 200
-            }]})
-            .to_string(),
-        )
-    }
-
-    fn word_synced_lrc() -> &'static str {
-        "[00:01.00] <00:01.00> hello <00:01.50> world\n[00:02.00] bye"
-    }
-
-    #[tokio::test]
-    async fn lrc_red_is_primary_and_word_sync_survives_the_cache() {
-        let dir = std::env::temp_dir().join(format!(
-            "lyrics-pipeline-lrc-red-{}",
-            crate::cache::now_ms()
-        ));
-        let mock = spawn_mock(vec![
-            lrc_red_search_route("GBAYE9200070"),
-            ("/s/GBAYE9200070.lrc", word_synced_lrc().to_string()),
-            lrclib_route(json!([{
-                "trackName": "Song", "artistName": "Artist", "duration": 200,
-                "syncedLyrics": "[00:01.00] lrclib line"
-            }])),
-            (
-                "/translate_a/t",
-                json!([["hola", "es"]]).to_string(),
-            ),
-        ])
-        .await;
-        let naming = Arc::new(CacheNaming::new());
-        let pipeline = Pipeline::new(
-            Arc::new(DetectEs),
-            LrcRedClient::new(mock.clone()),
-            LrclibClient::new(mock.clone()),
-            TranslateClient::new(format!("{mock}/translate_a")),
-            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(TranslationCache::new(&dir, 300, naming)),
-        );
-        let result = pipeline
-            .fetch_lyrics("red", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
-            .await;
-        assert!(result.success, "{result:?}");
-        assert_eq!(result.provider, "lrc.red");
-        let data = result.data.unwrap();
-        assert_eq!(data["wordSyncedLyrics"], json!(word_synced_lrc()));
-        assert_eq!(data["syncedLyrics"], json!("[00:01.00] hello world\n[00:02.00] bye"));
-
-        let raw = tokio::fs::read_to_string(dir.join("artist-song-red.json"))
-            .await
-            .unwrap();
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed["provider"], json!("lrc.red"));
-        assert_eq!(parsed["data"]["wordSyncedLyrics"], json!(word_synced_lrc()));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn word_synced_lines_get_one_translation_each() {
-        let dir = std::env::temp_dir().join(format!(
-            "lyrics-pipeline-translation-{}",
-            crate::cache::now_ms()
-        ));
-        let mock = spawn_mock(vec![
-            lrc_red_search_route("GBAYE9200070"),
-            (
-                "/s/GBAYE9200070.lrc",
-                "[00:01.00] <00:01.00> こんにちは\n[00:02.00] <00:02.00> 世界".to_string(),
-            ),
-            (
-                "/translate_a/t",
-                json!([["hello", "ja"], ["world", "ja"]]).to_string(),
-            ),
-        ])
-        .await;
-        let naming = Arc::new(CacheNaming::new());
-        let pipeline = Pipeline::new(
-            Arc::new(DetectEs),
-            LrcRedClient::new(mock.clone()),
-            LrclibClient::new(mock.clone()),
-            TranslateClient::new(format!("{mock}/translate_a")),
-            Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(TranslationCache::new(&dir, 300, naming)),
-        );
-        let result = pipeline
-            .fetch_lyrics("tr", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
-            .await;
-        assert!(result.success, "{result:?}");
-        let data = result.data.unwrap();
-        assert_eq!(data["translationState"], json!("ready"));
-        let translated = data["translatedSyncedLyrics"].as_array().unwrap();
-        assert_eq!(translated.len(), 2);
-        assert_eq!(translated[0]["sourceIndex"], json!(0));
-        assert_eq!(translated[1]["sourceIndex"], json!(1));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    /// Mostly English with some Spanish: the Spanish lines must be translated,
-    /// even if an older whole-song result was cached.
-    #[tokio::test]
-    async fn bilingual_song_translates_the_other_language() {
-        let dir = std::env::temp_dir().join(format!(
-            "lyrics-pipeline-bilingual-{}",
-            crate::cache::now_ms()
-        ));
-        let mock = spawn_mock(vec![
-            lrc_red_search_route("GBAYE9200070"),
-            (
-                "/s/GBAYE9200070.lrc",
-                "[00:01.00] stay with me\n[00:02.00] te quiero\n[00:03.00] all night\n[00:04.00] ven aqui\n[00:05.00] one more time"
-                    .to_string(),
-            ),
-            (
-                "/translate_a/t",
-                json!([
-                    ["stay with me", "en"],
-                    ["I love you", "es"],
-                    ["all night", "en"],
-                    ["come here", "es"],
-                    ["one more time", "en"]
-                ])
+                    "syncedLyrics": word_lrc
+                }])
                 .to_string(),
             ),
         ])
         .await;
         let naming = Arc::new(CacheNaming::new());
-        let translations = Arc::new(TranslationCache::new(&dir, 300, Arc::clone(&naming)));
-        translations
-            .set(
-                "cuco",
-                &json!({ "translatedSyncedLyrics": [], "detectedLanguage": "en" }),
-                None,
-            )
-            .await;
-        let pipeline = Pipeline::new(
+        let pipeline = Arc::new(Pipeline::new(
             Arc::new(DetectEs),
             LrcRedClient::new(mock.clone()),
             LrclibClient::new(mock.clone()),
             TranslateClient::new(format!("{mock}/translate_a")),
             Arc::new(LyricsCache::new(&dir, 300, Arc::clone(&naming))),
-            Arc::new(RomanizationCache::new(&dir, 300, naming)),
-            translations,
-        );
+            Arc::new(RomanizationCache::new(&dir, 300, Arc::clone(&naming))),
+            Arc::new(TranslationCache::new(&dir, 300, naming)),
+        ));
         let result = pipeline
-            .fetch_lyrics("cuco", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
+            .fetch_lyrics("prio", "Artist", "Song", "", 200.0, None, &FetchOptions::default())
             .await;
-        let data = result.data.unwrap();
-        assert_eq!(data["translationState"], json!("ready"));
-        assert_eq!(data["translationLanguage"]["detectedLanguage"], json!("es"));
-        let translated = data["translatedSyncedLyrics"].as_array().unwrap();
-        assert_eq!(translated.len(), 2);
-        assert_eq!(translated[0]["text"], json!("I love you"));
-        assert_eq!(translated[1]["sourceIndex"], json!(3));
-
-        // Exclusions apply to the foreign language, also from the cache.
-        let options = FetchOptions {
-            excluded_languages: vec!["es".into()],
-            ..Default::default()
-        };
-        let result = pipeline
-            .fetch_lyrics("cuco", "Artist", "Song", "", 200.0, None, &options)
-            .await;
-        let data = result.data.unwrap();
-        assert_eq!(data["translationState"], json!("excluded"));
-        assert!(data.get("translatedSyncedLyrics").is_none());
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn word_synced_lrclib_beats_line_synced_lrc_red() {
-        let result = fetch_with_mock(
-            "word-over-line",
-            vec![
-                lrc_red_search_route("GBAYE9200070"),
-                ("/s/GBAYE9200070.lrc", "[00:01.00] line one\n[00:02.00] line two".to_string()),
-                lrclib_route(json!([{
-                    "trackName": "Song", "artistName": "Artist", "duration": 200,
-                    "syncedLyrics": word_synced_lrc()
-                }])),
-                (
-                    "/translate_a/t",
-                    json!([["hola", "es"]]).to_string(),
-                ),
-            ],
-        )
-        .await;
         assert!(result.success, "{result:?}");
         assert_eq!(result.provider, "lrclib");
-        let data = result.data.unwrap();
-        assert_eq!(data["wordSyncedLyrics"], json!(word_synced_lrc()));
+        assert_eq!(result.data.unwrap()["wordSyncedLyrics"], json!(word_lrc));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

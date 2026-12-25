@@ -1,53 +1,20 @@
-//! Environment configuration with the same names/defaults as the Node server.
+//! Environment configuration for `lyric-server`.
 
 use std::path::{Path, PathBuf};
 
+pub use lyrics_api::ImageProxyConfig;
 
 fn env_string(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-fn js_number_strict(raw: &str) -> f64 {
-    let text = raw.trim();
-    if text.is_empty() {
-        return 0.0;
-    }
-    let lower = text.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("0x") {
-        return i64::from_str_radix(rest, 16).map(|v| v as f64).unwrap_or(f64::NAN);
-    }
-    if let Some(rest) = lower.strip_prefix("0o") {
-        return i64::from_str_radix(rest, 8).map(|v| v as f64).unwrap_or(f64::NAN);
-    }
-    if let Some(rest) = lower.strip_prefix("0b") {
-        return i64::from_str_radix(rest, 2).map(|v| v as f64).unwrap_or(f64::NAN);
-    }
-    if lower == "infinity" || lower == "+infinity" {
-        return f64::INFINITY;
-    }
-    if lower == "-infinity" {
-        return f64::NEG_INFINITY;
-    }
-    text.parse::<f64>().unwrap_or(f64::NAN)
+fn env_usize_or(name: &str, fallback: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(fallback)
 }
-
-fn env_number_or(name: &str, fallback: f64) -> f64 {
-    match std::env::var(name) {
-        Ok(raw) => {
-            let value = js_number_strict(&raw);
-            if value.is_finite() && value != 0.0 {
-                value
-            } else {
-                fallback
-            }
-        }
-        Err(_) => fallback,
-    }
-}
-
-// Image proxy configuration is shared with yt-share-server (the implementation
-// lives in crates/lyrics-api), so both apps accept the same env names.
-pub use lyrics_api::ImageProxyConfig;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -82,10 +49,6 @@ fn default_public_dir() -> PathBuf {
     if second.is_dir() {
         return second;
     }
-    // Development fallback: the client's build output inside this repo
-    // (works when run from the repo root or from crates/lyric-server).
-    // `public_dir` is the folder that contains `lyrics/`, because URLs are
-    // served as /lyrics/... relative to it (and writes lyrics.html next to it).
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     for rel in ["client/build", "../../client/build"] {
         let candidate = cwd.join(rel);
@@ -109,7 +72,7 @@ fn default_lyrics_dir() -> PathBuf {
 
 impl Config {
     pub fn from_env() -> Self {
-        let port = env_number_or("PORT", 1312.0) as u16;
+        let port = env_usize_or("PORT", 1312).min(u16::MAX as usize) as u16;
         let public_dir = crate::static_files::absolute_dir(
             &env_string("PUBLIC_DIR")
                 .map(PathBuf::from)
@@ -127,30 +90,12 @@ impl Config {
         let translate_base_url = env_string("TRANSLATE_BASE_URL")
             .unwrap_or_else(|| "https://translate.googleapis.com/translate_a".to_string());
         let translation_inmemory_max_entries =
-            env_number_or("TRANSLATION_INMEMORY_MAX_ENTRIES", 300.0).max(0.0) as usize;
+            env_usize_or("TRANSLATION_INMEMORY_MAX_ENTRIES", 300);
         let romanization_inmemory_max_entries =
-            env_number_or("ROMANIZATION_INMEMORY_MAX_ENTRIES", 300.0).max(0.0) as usize;
-        let lyrics_inmemory_max_entries =
-            env_number_or("LYRICS_INMEMORY_MAX_ENTRIES", 300.0).max(0.0) as usize;
-        // Accepted and ignored for compatibility.
-        for ignored in [
-            "ROMANIZATION_IDLE_UNLOAD_MS",
-            "ROMANIZATION_UNLOAD_IMMEDIATELY",
-            "ROMANIZATION_FORCE_GC_AFTER_UNLOAD",
-            "SMTC_HELPER_PATH",
-            "SMTC_MIN_ARTWORK_PX",
-            "LYRICS_CACHE_HIT_TTL",
-            "MAX_RECENT_LYRICS_CACHE_HITS",
-        ] {
-            if std::env::var(ignored).is_ok() {
-                lyrics_core::log::log_event(
-                    "warn",
-                    "CONFIG",
-                    &format!("{ignored} is accepted but has no effect in the Rust server"),
-                );
-            }
-        }
-        let smtc_source = std::env::var("SMTC_SOURCE").ok().filter(|v| !v.trim().is_empty());
+            env_usize_or("ROMANIZATION_INMEMORY_MAX_ENTRIES", 300);
+        let lyrics_inmemory_max_entries = env_usize_or("LYRICS_INMEMORY_MAX_ENTRIES", 300);
+        let smtc_source = env_string("SMTC_SOURCE");
+
         Self {
             port,
             host: env_string("HOST").unwrap_or_else(|| "0.0.0.0".to_string()),

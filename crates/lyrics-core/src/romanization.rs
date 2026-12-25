@@ -33,55 +33,57 @@ impl Romanizer for NoopRomanizer {
     }
 }
 
-/// `romanizeTextWithOriginalMethod(text)`.
-pub fn romanize_text_with_original_method(romanizer: &dyn Romanizer, text: &str) -> String {
+/// Romanizes one lyric line. Unambiguous scripts (Hiragana/Katakana, Hangul)
+/// bypass statistical language detection; only Han-only lines consult Lingua
+/// (unless `song_has_kana` already identifies the song as Japanese).
+pub fn romanize_line(romanizer: &dyn Romanizer, text: &str, song_has_kana: bool) -> String {
     if text.is_empty() {
         return text.to_string();
     }
-    if !has_japanese(text) && !has_korean(text) && !has_chinese(text) {
+    let ja = has_japanese(text);
+    let ko = has_korean(text);
+    let zh = has_chinese(text);
+    if !ja && !ko && !zh {
         return text.to_string();
     }
-    let detected = romanizer.detect_language(text).unwrap_or_default();
-    match detected.as_str() {
-        "ja" | "jpn" => {
-            return romanizer
-                .romanize_japanese(text)
-                .filter(|out| !out.is_empty())
-                .unwrap_or_else(|| text.to_string())
-        }
-        "ko" | "kor" => {
-            return romanizer
-                .romanize_korean(text)
-                .filter(|out| !out.is_empty())
-                .unwrap_or_else(|| text.to_string())
-        }
-        "zh" | "cmn" => {
-            return romanizer
-                .romanize_chinese(text)
-                .filter(|out| !out.is_empty())
-                .unwrap_or_else(|| text.to_string())
-        }
-        _ => {}
-    }
-    if has_japanese(text) {
+    if ja {
         return romanizer
             .romanize_japanese(text)
             .filter(|out| !out.is_empty())
             .unwrap_or_else(|| text.to_string());
     }
-    if has_korean(text) {
+    if ko {
         return romanizer
             .romanize_korean(text)
             .filter(|out| !out.is_empty())
             .unwrap_or_else(|| text.to_string());
     }
-    if has_chinese(text) {
+    // Han-only line: if the song uses Japanese kana, treat as Japanese Kanji.
+    if song_has_kana {
         return romanizer
-            .romanize_chinese(text)
+            .romanize_japanese(text)
             .filter(|out| !out.is_empty())
             .unwrap_or_else(|| text.to_string());
     }
-    text.to_string()
+    let detected = romanizer.detect_language(text).unwrap_or_default();
+    match detected.as_str() {
+        "ja" | "jpn" => romanizer
+            .romanize_japanese(text)
+            .filter(|out| !out.is_empty())
+            .unwrap_or_else(|| text.to_string()),
+        "ko" | "kor" => romanizer
+            .romanize_korean(text)
+            .filter(|out| !out.is_empty())
+            .unwrap_or_else(|| text.to_string()),
+        _ => romanizer
+            .romanize_chinese(text)
+            .filter(|out| !out.is_empty())
+            .unwrap_or_else(|| text.to_string()),
+    }
+}
+
+pub fn romanize_text_with_original_method(romanizer: &dyn Romanizer, text: &str) -> String {
+    romanize_line(romanizer, text, false)
 }
 
 /// `isRomanizableLyricsData(data)`.
@@ -110,7 +112,6 @@ fn tag_regex() -> &'static Regex {
 fn prefix_regex() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
-        // JS `.` excludes \r, \n, U+2028 and U+2029.
         Regex::new(r"^(\[[^\]]+\]\s*)([^\r\n\u{2028}\u{2029}]*)").expect("valid prefix regex")
     })
 }
@@ -118,6 +119,7 @@ fn prefix_regex() -> &'static Regex {
 /// `romanizeSyncedLyricsText(syncedText)`.
 pub fn romanize_synced_lyrics_text(romanizer: &dyn Romanizer, synced_text: &str) -> String {
     let normalized = normalize_wrapped_text(synced_text);
+    let song_has_kana = has_japanese(&normalized);
     let re = prefix_regex();
     normalized
         .split('\n')
@@ -125,12 +127,9 @@ pub fn romanize_synced_lyrics_text(romanizer: &dyn Romanizer, synced_text: &str)
             Some(captures) => {
                 let prefix = captures.get(1).map(|m| m.as_str()).unwrap_or("");
                 let lyric = captures.get(2).map(|m| m.as_str()).unwrap_or("");
-                format!(
-                    "{prefix}{}",
-                    romanize_text_with_original_method(romanizer, lyric)
-                )
+                format!("{prefix}{}", romanize_line(romanizer, lyric, song_has_kana))
             }
-            None => romanize_text_with_original_method(romanizer, line),
+            None => romanize_line(romanizer, line, song_has_kana),
         })
         .collect::<Vec<_>>()
         .join("\n")

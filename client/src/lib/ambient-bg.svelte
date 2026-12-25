@@ -1,9 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 
-	let { color, accent }: { color: string; accent: string } = $props();
+	let { color, accent, paused = false }: { color: string; accent: string; paused?: boolean } = $props();
 
-	// one small tile of random grey, drawn once; after that the grain only moves it around
 	let grain = $state('');
 	onMount(() => {
 		const canvas = document.createElement('canvas');
@@ -20,13 +19,12 @@
 	});
 </script>
 
-<div class="ambient-bg" style:--amb={color} style:--amb-accent={accent} aria-hidden="true">
+<div class="ambient-bg" class:paused style:--amb={color} style:--amb-accent={accent} aria-hidden="true">
 	<i></i><i></i><i></i>
 	<div class="grain" style:background-image={grain}></div>
 </div>
 
 <style>
-	/* registered, so a new song's color fades in instead of snapping */
 	@property --amb { syntax: '<color>'; inherits: true; initial-value: #121212; }
 	@property --amb-accent { syntax: '<color>'; inherits: true; initial-value: #ffffff; }
 
@@ -35,13 +33,16 @@
 		pointer-events: none; background: #050505;
 		transition: --amb 2s ease, --amb-accent 2s ease;
 	}
-	/* soft edges come from the gradient: no filter: blur(), which is costly */
 	i {
 		position: absolute; width: 90vmax; aspect-ratio: 1; border-radius: 50%;
 		background: radial-gradient(closest-side, var(--blob) 15%, transparent);
-		opacity: 0.7; /* overall brightness: lower is darker */
+		opacity: 0.7;
 		animation: drift var(--time) ease-in-out infinite alternate;
 		will-change: transform;
+	}
+	.ambient-bg.paused i,
+	.ambient-bg.paused .grain {
+		animation-play-state: paused;
 	}
 	i:nth-child(1) {
 		--blob: color-mix(in srgb, var(--amb) 85%, black); --time: 26s;
@@ -57,16 +58,14 @@
 		left: 10vw; bottom: -50vmax; --x: 15vw; --y: -55vh;
 		animation-delay: -25s;
 	}
-	/* uneven scale plus rotation stretches each blob, like slow wax */
 	@keyframes drift {
 		0% { transform: translate(0, 0) rotate(0deg) scale(1, 0.8); }
 		50% { transform: translate(calc(var(--x) * 0.7), calc(var(--y) * 0.35)) rotate(50deg) scale(0.8, 1.1); }
 		100% { transform: translate(var(--x), var(--y)) rotate(100deg) scale(1.1, 0.85); }
 	}
-	/* film grain: a transform-only animation in hard steps, so nothing is repainted */
 	.grain {
 		position: absolute; inset: -160px;
-		opacity: 0.045; /* strength of the noise */
+		opacity: 0.045;
 		animation: grain 0.8s steps(1) infinite;
 		will-change: transform;
 	}

@@ -3,7 +3,6 @@
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { cubicIn, cubicOut } from 'svelte/easing';
 	import { fly } from 'svelte/transition';
-	import { asset } from '$app/paths';
 	import { server } from './connection.svelte.ts';
 	import type { Place } from '#lyrics/types';
 
@@ -105,7 +104,7 @@
 					{:else}
 						<span
 							class="cover-placeholder"
-							style:background-image={`url(${asset('icon.png')})`}
+							style:background-image="url('./icon.png')"
 							aria-hidden="true"
 						></span>
 					{/if}

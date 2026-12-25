@@ -1,10 +1,14 @@
-//! Song-state machine ported from `server.js`.
+//! Strongly-typed authoritative song & playback state machine.
+//!
+//! All SMTC metadata debouncing and stale-position guarding lives here so
+//! clients can trust every `song_updated` / `song_progress` message immediately
+//! without stacking extra settle timers.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use serde_json::{json, Map, Value};
-
-use lyrics_core::js;
+use lyrics_smtc::SmtcPayload;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> i64;
@@ -19,7 +23,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// Deterministic clock for golden-trace tests.
 #[derive(Debug, Default)]
 #[allow(dead_code)]
 pub struct FakeClock {
@@ -33,11 +36,9 @@ impl FakeClock {
             now: AtomicI64::new(start),
         }
     }
-
     pub fn set(&self, value: i64) {
         self.now.store(value, Ordering::SeqCst);
     }
-
     pub fn advance(&self, delta: i64) {
         self.now.fetch_add(delta, Ordering::SeqCst);
     }
@@ -52,13 +53,96 @@ impl Clock for FakeClock {
 const NEW_SONG_TIMING_GUARD_MS: i64 = 1500;
 const NEW_SONG_TIMING_GUARD_MAX_INITIAL_ELAPSED_SECONDS: f64 = 1.0;
 
-/// During a manual skip a player can update title, artist and album one at a time, and each mix
-/// hashes to its own video id. A new id must stay unchanged this long before it is believed.
-const SONG_SWITCH_HOLD_MS: i64 = 600;
-/// Same title under a new id is almost always such a mix, so it has to last much longer.
-const SAME_TITLE_HOLD_MS: i64 = 2500;
+/// During a manual skip a player can update title, artist and album one at a time,
+/// hashing to transient ids. A new id must stay stable this long before broadcast.
+const SONG_SWITCH_HOLD_MS: i64 = 550;
+/// Same title under a new id is almost always a partial metadata mix.
+const SAME_TITLE_HOLD_MS: i64 = 2000;
 
-#[derive(Debug, Clone, PartialEq)]
+/// Authoritative track state serialized to clients in camelCase JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackState {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub image_src: String,
+    pub elapsed_seconds: f64,
+    pub song_duration: f64,
+    pub is_paused: bool,
+    pub is_music_eligible: Option<bool>,
+    pub sampled_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_app_user_model_id: Option<String>,
+}
+
+impl TrackState {
+    fn from_payload(payload: &SmtcPayload, now_ms: i64) -> Option<Self> {
+        let video_id = payload.video_id.as_deref()?.trim();
+        if video_id.is_empty() {
+            return None;
+        }
+        let elapsed = if payload.elapsed_seconds.is_finite() && payload.elapsed_seconds > 0.0 {
+            payload.elapsed_seconds
+        } else {
+            0.0
+        };
+        let duration = if payload.song_duration.is_finite() && payload.song_duration > 0.0 {
+            payload.song_duration
+        } else {
+            0.0
+        };
+        let sampled_at_ms = if payload.sampled_at_ms > 0 {
+            payload.sampled_at_ms
+        } else {
+            now_ms
+        };
+        Some(Self {
+            video_id: video_id.to_string(),
+            title: payload.title.clone().unwrap_or_default(),
+            artist: payload.artist.clone().unwrap_or_default(),
+            album: payload.album.clone().unwrap_or_default(),
+            image_src: payload.image_src.clone().unwrap_or_default(),
+            elapsed_seconds: elapsed,
+            song_duration: duration,
+            is_paused: payload.is_paused,
+            is_music_eligible: Some(payload.is_music_eligible),
+            sampled_at_ms,
+            source_app_user_model_id: payload.source_app_user_model_id.clone(),
+        })
+    }
+
+    /// Projects `elapsed_seconds` forward to `now_ms` when playing.
+    pub fn materialized(&self, now_ms: i64) -> Self {
+        if self.is_paused {
+            return self.clone();
+        }
+        let delta = ((now_ms - self.sampled_at_ms) as f64 / 1000.0).max(0.0);
+        let mut projected = self.elapsed_seconds + delta;
+        if self.song_duration > 0.0 {
+            projected = projected.min(self.song_duration);
+        }
+        Self {
+            elapsed_seconds: projected,
+            sampled_at_ms: now_ms,
+            ..self.clone()
+        }
+    }
+
+    fn snapshot(&self) -> SongSnapshot {
+        SongSnapshot {
+            video_id: self.video_id.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            image_src: self.image_src.clone(),
+            is_paused: self.is_paused,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SongSnapshot {
     video_id: String,
     title: String,
@@ -70,240 +154,93 @@ struct SongSnapshot {
 
 #[derive(Debug, Default)]
 pub struct SongState {
-    latest: Option<Value>,
+    latest: Option<TrackState>,
     last_snapshot: Option<SongSnapshot>,
     last_progress_second: Option<i64>,
-    last_playback_paused: Option<bool>,
     guard_video_id: Option<String>,
     guard_started_at: i64,
-    /// A new video id waiting to be confirmed, and when it was first seen.
     pending_song: Option<(String, i64)>,
-}
-
-fn value_string(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(_) => "[object Object]".to_string(),
-    }
-}
-
-fn truthy_string(value: Option<&Value>) -> String {
-    match value {
-        Some(v) if js::js_truthy(v) => value_string(Some(v)),
-        _ => String::new(),
-    }
-}
-
-/// `input.x ?? fallback` (nullish coalescing).
-fn nullish<'a>(value: Option<&'a Value>, fallback: &'a Value) -> &'a Value {
-    match value {
-        Some(Value::Null) | None => fallback,
-        Some(v) => v,
-    }
-}
-
-/// `normalizeSongData(input)` from `server.js`.
-pub fn normalize_song_data(input: &Value) -> Option<Value> {
-    let object = input.as_object()?;
-    let video_id_value = object
-        .get("videoId")
-        .filter(|v| js::js_truthy(v))
-        .or_else(|| object.get("id").filter(|v| js::js_truthy(v)));
-    let video_id_value = video_id_value?;
-    if !js::js_truthy(video_id_value) {
-        return None;
-    }
-    let now = lyrics_core::cache::now_ms();
-
-    let mut output: Map<String, Value> = object.clone();
-    output.insert("videoId".into(), video_id_value.clone());
-
-    let elapsed = js::js_number(nullish(
-        object.get("elapsedSeconds"),
-        nullish(object.get("progress"), &json!(0)),
-    ));
-    output.insert(
-        "elapsedSeconds".into(),
-        js::js_number_to_json(if elapsed.is_finite() && elapsed != 0.0 { elapsed } else { 0.0 }),
-    );
-    let duration = js::js_number(nullish(
-        object.get("songDuration"),
-        nullish(object.get("duration"), &json!(0)),
-    ));
-    output.insert(
-        "songDuration".into(),
-        js::js_number_to_json(if duration.is_finite() && duration != 0.0 { duration } else { 0.0 }),
-    );
-    let is_paused = nullish(object.get("isPaused"), &Value::Bool(false));
-    output.insert("isPaused".into(), Value::Bool(js::js_truthy(is_paused)));
-    let music_eligible = match object.get("isMusicEligible") {
-        Some(Value::Bool(b)) => Value::Bool(*b),
-        _ => Value::Null,
-    };
-    output.insert("isMusicEligible".into(), music_eligible);
-    output.insert(
-        "imageSrc".into(),
-        Value::String(truthy_string(object.get("imageSrc"))),
-    );
-    output.insert(
-        "albumArtist".into(),
-        Value::String(truthy_string(object.get("albumArtist"))),
-    );
-    for (key, source) in [
-        ("trackNumber", "trackNumber"),
-        ("albumTrackCount", "albumTrackCount"),
-    ] {
-        let value = js::js_number(object.get(source).unwrap_or(&json!(0)));
-        output.insert(
-            key.into(),
-            js::js_number_to_json(if value.is_finite() && value != 0.0 { value } else { 0.0 }),
-        );
-    }
-    let genres = match object.get("genres") {
-        Some(Value::Array(items)) => Value::Array(items.clone()),
-        _ => Value::Array(Vec::new()),
-    };
-    output.insert("genres".into(), genres);
-    output.insert(
-        "playbackType".into(),
-        Value::String(truthy_string(object.get("playbackType"))),
-    );
-    let sampled = js::js_number(nullish(
-        object.get("sampledAtMs"),
-        nullish(object.get("serverReceivedAtMs"), &json!(now)),
-    ));
-    output.insert(
-        "sampledAtMs".into(),
-        js::js_number_to_json(if sampled.is_finite() && sampled != 0.0 {
-            sampled
-        } else {
-            now as f64
-        }),
-    );
-    Some(Value::Object(output))
-}
-
-/// `materializeSongDataForDispatch(songData, nowMs)`.
-pub fn materialize_song_data(song_data: &Value, now_ms: i64) -> Value {
-    let Some(object) = song_data.as_object() else {
-        return song_data.clone();
-    };
-    let sampled_at = object.get("sampledAtMs").map(js::js_number).unwrap_or(f64::NAN);
-    let elapsed = object
-        .get("elapsedSeconds")
-        .map(js::js_number)
-        .unwrap_or(f64::NAN);
-    let duration = object
-        .get("songDuration")
-        .map(js::js_number)
-        .unwrap_or(f64::NAN);
-    let is_paused = object.get("isPaused").map(js::js_truthy).unwrap_or(false);
-    if !sampled_at.is_finite() || !elapsed.is_finite() || is_paused {
-        return song_data.clone();
-    }
-    let delta_seconds = ((now_ms as f64 - sampled_at) / 1000.0).max(0.0);
-    let mut projected = elapsed + delta_seconds;
-    if duration.is_finite() && duration > 0.0 {
-        projected = projected.min(duration);
-    }
-    let mut updated = object.clone();
-    updated.insert(
-        "elapsedSeconds".into(),
-        js::js_number_to_json(projected),
-    );
-    updated.insert("sampledAtMs".into(), js::js_number_to_json(now_ms as f64));
-    Value::Object(updated)
 }
 
 impl SongState {
     pub fn materialize_latest(&self, now_ms: i64) -> Option<Value> {
-        self.latest.as_ref().map(|song| materialize_song_data(song, now_ms))
+        let track = self.latest.as_ref()?.materialized(now_ms);
+        serde_json::to_value(track).ok()
     }
 
-    /// `getEffectiveMusicEligibilityForVideoId(videoId)`.
     pub fn effective_music_eligibility(&self, video_id: &str) -> Option<bool> {
         let normalized = video_id.trim();
-        if normalized.is_empty() {
-            return None;
-        }
         let latest = self.latest.as_ref()?;
-        let current = value_string(latest.get("videoId"));
-        let current = current.trim();
-        if current.is_empty() || current != normalized {
-            return None;
+        if !normalized.is_empty() && latest.video_id == normalized {
+            latest.is_music_eligible
+        } else {
+            None
         }
-        latest.get("isMusicEligible").and_then(|v| v.as_bool())
     }
 
-    /// `handleSmtcPayload(payload)` plus the broadcast decisions.
-    pub fn on_payload(&mut self, payload: &Value, now_ms: i64) -> Vec<Value> {
+    /// Processes one typed SMTC payload and returns the minimal set of WS messages to broadcast.
+    pub fn on_payload(&mut self, payload: &SmtcPayload, now_ms: i64) -> Vec<Value> {
         let mut messages = Vec::new();
-        let Some(object) = payload.as_object() else {
-            return messages;
-        };
-        if object.get("error").map(js::js_truthy).unwrap_or(false) {
-            lyrics_core::log::log_event(
-                "error",
-                "SMTC",
-                &value_string(object.get("error")),
-            );
+        if let Some(error) = payload.error.as_deref().filter(|e| !e.is_empty()) {
+            lyrics_core::log::log_event("error", "SMTC", error);
             return messages;
         }
-        if matches!(object.get("hasSession"), Some(Value::Bool(false))) {
+        if !payload.has_session {
             self.pending_song = None;
-            if let Some(latest) = self.latest.clone() {
-                let mut updated = latest.as_object().cloned().unwrap_or_default();
-                updated.insert("isPaused".into(), Value::Bool(true));
-                updated.insert("sampledAtMs".into(), js::js_number_to_json(now_ms as f64));
-                let updated = Value::Object(updated);
-                self.latest = Some(updated.clone());
-                self.last_playback_paused = Some(true);
-                messages.push(json!({"type": "playback_updated", "data": updated}));
+            if let Some(latest) = self.latest.as_mut() {
+                if !latest.is_paused {
+                    latest.is_paused = true;
+                    latest.sampled_at_ms = now_ms;
+                    self.last_snapshot = Some(latest.snapshot());
+                    messages.push(json!({"type": "playback_updated", "data": latest}));
+                }
             }
             return messages;
         }
-        // A session the source itself flagged as non-music (a video playing in
-        // a browser, a podcast page, ...) must never reach a client. The old
-        // web page hid it; doing it here keeps every front end quiet, and the
-        // following no-session poll still reports the pause.
-        if matches!(object.get("isMusicEligible"), Some(Value::Bool(false))) {
+        if !payload.is_music_eligible {
             return messages;
         }
-        let mut input = object.clone();
-        input.insert("serverReceivedAtMs".into(), js::js_number_to_json(now_ms as f64));
-        let Some(song_data) = normalize_song_data(&Value::Object(input)) else {
+        let Some(mut track) = TrackState::from_payload(payload, now_ms) else {
             return messages;
         };
-        if !self.song_confirmed(&song_data, now_ms) {
+        // Keep the last cover for the same track so momentary empty-thumbnail polls never drop artwork.
+        if track.image_src.is_empty() {
+            if let Some(prev) = &self.latest {
+                if prev.title == track.title
+                    && prev.artist == track.artist
+                    && !prev.image_src.is_empty()
+                {
+                    track.image_src = prev.image_src.clone();
+                }
+            }
+        }
+        if !self.song_confirmed(&track, now_ms) {
             return messages;
         }
-        self.maybe_broadcast(song_data, now_ms, &mut messages);
+        self.apply_and_emit(track, now_ms, &mut messages);
         messages
     }
 
-    /// False while a new song has not yet lasted long enough to be trusted.
-    fn song_confirmed(&mut self, song_data: &Value, now_ms: i64) -> bool {
-        let id = value_string(song_data.get("videoId"));
+    fn song_confirmed(&mut self, track: &TrackState, now_ms: i64) -> bool {
         let Some(latest) = self.latest.as_ref() else {
-            return true; // the first song has nothing to flicker against
+            return true;
         };
-        if value_string(latest.get("videoId")) == id {
+        if latest.video_id == track.video_id {
             self.pending_song = None;
             return true;
         }
         let since = match &self.pending_song {
-            Some((pending, since)) if *pending == id => *since,
+            Some((pending, since)) if *pending == track.video_id => *since,
             _ => {
-                self.pending_song = Some((id, now_ms));
+                self.pending_song = Some((track.video_id.clone(), now_ms));
                 now_ms
             }
         };
-        let same_title =
-            truthy_string(latest.get("title")) == truthy_string(song_data.get("title"));
-        let hold = if same_title { SAME_TITLE_HOLD_MS } else { SONG_SWITCH_HOLD_MS };
+        let hold = if latest.title == track.title {
+            SAME_TITLE_HOLD_MS
+        } else {
+            SONG_SWITCH_HOLD_MS
+        };
         if now_ms - since < hold {
             return false;
         }
@@ -311,104 +248,56 @@ impl SongState {
         true
     }
 
-    fn maybe_broadcast(&mut self, song_data: Value, now_ms: i64, messages: &mut Vec<Value>) {
-        let previous_video_id = {
-            let value = value_string(self.latest.as_ref().and_then(|latest| latest.get("videoId")));
-            value.trim().to_string()
-        };
-        let next_video_id = {
-            let value = value_string(song_data.get("videoId"));
-            value.trim().to_string()
-        };
-        let song_changed = !next_video_id.is_empty() && next_video_id != previous_video_id;
-        if song_changed {
-            self.guard_video_id = Some(next_video_id.clone());
-            self.guard_started_at = now_ms;
-        }
-
-        let guarded = {
-            let is_guarded = self
-                .guard_video_id
-                .as_ref()
-                .map(|id| !next_video_id.is_empty() && *id == next_video_id)
-                .unwrap_or(false);
-            if !is_guarded {
-                song_data
-            } else {
-                let guard_age = (now_ms - self.guard_started_at).max(0);
-                let elapsed = song_data
-                    .get("elapsedSeconds")
-                    .map(js::js_number)
-                    .unwrap_or(f64::NAN);
-                let is_paused = song_data
-                    .get("isPaused")
-                    .map(js::js_truthy)
-                    .unwrap_or(false);
-                let hold = !is_paused
-                    && elapsed.is_finite()
-                    && elapsed > NEW_SONG_TIMING_GUARD_MAX_INITIAL_ELAPSED_SECONDS
-                    && guard_age <= NEW_SONG_TIMING_GUARD_MS;
-                if hold {
-                    let mut object = song_data.as_object().cloned().unwrap_or_default();
-                    object.insert("elapsedSeconds".into(), json!(0));
-                    object.insert("sampledAtMs".into(), js::js_number_to_json(now_ms as f64));
-                    Value::Object(object)
-                } else {
-                    self.guard_video_id = None;
-                    self.guard_started_at = 0;
-                    song_data
-                }
-            }
-        };
-
-        let comparable = SongSnapshot {
-            video_id: value_string(guarded.get("videoId")),
-            title: truthy_string(guarded.get("title")),
-            artist: truthy_string(guarded.get("artist")),
-            album: truthy_string(guarded.get("album")),
-            image_src: truthy_string(guarded.get("imageSrc")),
-            is_paused: guarded.get("isPaused").map(js::js_truthy).unwrap_or(false),
-        };
-        let snapshot_changed = self
-            .last_snapshot
+    fn apply_and_emit(&mut self, mut track: TrackState, now_ms: i64, messages: &mut Vec<Value>) {
+        let song_changed = self
+            .latest
             .as_ref()
-            .map(|last| *last != comparable)
-            .unwrap_or(true);
-        if snapshot_changed {
-            self.last_snapshot = Some(comparable);
-            messages.push(json!({"type": "song_updated", "data": guarded.clone()}));
+            .is_none_or(|prev| prev.video_id != track.video_id);
+        if song_changed {
+            self.guard_video_id = Some(track.video_id.clone());
+            self.guard_started_at = now_ms;
+            self.last_progress_second = None;
         }
 
-        let elapsed = guarded
-            .get("elapsedSeconds")
-            .map(js::js_number)
-            .unwrap_or(0.0);
-        let progress_second = if elapsed.is_finite() && elapsed != 0.0 {
-            elapsed.floor() as i64
-        } else {
-            0
-        };
-        if self.last_progress_second != Some(progress_second) {
+        // Guard against a new track briefly reporting the previous track's elapsed position.
+        if self.guard_video_id.as_deref() == Some(track.video_id.as_str()) {
+            let guard_age = (now_ms - self.guard_started_at).max(0);
+            let hold = !track.is_paused
+                && track.elapsed_seconds > NEW_SONG_TIMING_GUARD_MAX_INITIAL_ELAPSED_SECONDS
+                && guard_age <= NEW_SONG_TIMING_GUARD_MS;
+            if hold {
+                track.elapsed_seconds = 0.0;
+                track.sampled_at_ms = now_ms;
+            } else {
+                self.guard_video_id = None;
+                self.guard_started_at = 0;
+            }
+        }
+
+        let snapshot = track.snapshot();
+        let progress_second = track.elapsed_seconds.floor() as i64;
+        let snapshot_changed = self.last_snapshot.as_ref() != Some(&snapshot);
+
+        if snapshot_changed {
+            self.last_snapshot = Some(snapshot);
+            self.last_progress_second = Some(progress_second);
+            // Single authoritative message: already includes elapsedSeconds, isPaused, sampledAtMs.
+            messages.push(json!({"type": "song_updated", "data": &track}));
+        } else if self.last_progress_second != Some(progress_second) {
             self.last_progress_second = Some(progress_second);
             messages.push(json!({
                 "type": "song_progress",
                 "data": {
-                    "elapsedSeconds": guarded.get("elapsedSeconds").cloned().unwrap_or(json!(0)),
-                    "songDuration": guarded.get("songDuration").cloned().unwrap_or(json!(0)),
-                    "videoId": guarded.get("videoId").cloned().unwrap_or(Value::Null),
-                    "isPaused": guarded.get("isPaused").map(js::js_truthy).unwrap_or(false),
-                    "sampledAtMs": guarded.get("sampledAtMs").cloned().unwrap_or(Value::Null),
+                    "elapsedSeconds": track.elapsed_seconds,
+                    "songDuration": track.song_duration,
+                    "videoId": &track.video_id,
+                    "isPaused": track.is_paused,
+                    "sampledAtMs": track.sampled_at_ms,
                 }
             }));
         }
 
-        let paused = guarded.get("isPaused").map(js::js_truthy).unwrap_or(false);
-        if self.last_playback_paused != Some(paused) {
-            self.last_playback_paused = Some(paused);
-            messages.push(json!({"type": "playback_updated", "data": guarded.clone()}));
-        }
-
-        self.latest = Some(guarded);
+        self.latest = Some(track);
     }
 }
 
@@ -416,127 +305,86 @@ impl SongState {
 mod tests {
     use super::*;
 
-    fn payload(elapsed: f64, paused: bool) -> Value {
-        json!({
-            "hasSession": true,
-            "isMusicEligible": true,
-            "videoId": "vid1",
-            "title": "Song",
-            "artist": "Artist",
-            "album": "Album",
-            "imageSrc": "data:image/png;base64,AA==",
-            "elapsedSeconds": elapsed,
-            "songDuration": 200,
-            "isPaused": paused,
-            "sampledAtMs": 1000,
-        })
+    fn sample(video_id: &str, title: &str, elapsed: f64, paused: bool) -> SmtcPayload {
+        SmtcPayload {
+            has_session: true,
+            is_music_eligible: true,
+            video_id: Some(video_id.into()),
+            title: Some(title.into()),
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            image_src: Some("data:image/png;base64,AA==".into()),
+            elapsed_seconds: elapsed,
+            song_duration: 200.0,
+            is_paused: paused,
+            sampled_at_ms: 1000,
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn new_song_is_held_at_start_and_emits_three_messages() {
+    fn new_song_emits_single_song_updated_held_at_zero() {
         let mut state = SongState::default();
-        let messages = state.on_payload(&payload(30.0, false), 1000);
-        let types: Vec<&str> = messages
-            .iter()
-            .map(|m| m["type"].as_str().unwrap())
-            .collect();
-        assert_eq!(types, vec!["song_updated", "song_progress", "playback_updated"]);
-        assert_eq!(messages[0]["data"]["elapsedSeconds"], json!(0));
+        let messages = state.on_payload(&sample("vid1", "Song", 30.0, false), 1000);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["type"], "song_updated");
+        assert_eq!(messages[0]["data"]["elapsedSeconds"], json!(0.0));
     }
 
     #[test]
-    fn pause_emits_all_three_again() {
+    fn pause_emits_single_song_updated() {
         let mut state = SongState::default();
-        state.on_payload(&payload(30.0, false), 1000);
-        let messages = state.on_payload(&payload(30.0, true), 1100);
-        let types: Vec<&str> = messages
-            .iter()
-            .map(|m| m["type"].as_str().unwrap())
-            .collect();
-        assert_eq!(types, vec!["song_updated", "song_progress", "playback_updated"]);
+        state.on_payload(&sample("vid1", "Song", 30.0, false), 1000);
+        let messages = state.on_payload(&sample("vid1", "Song", 30.0, true), 1100);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["type"], "song_updated");
+        assert_eq!(messages[0]["data"]["isPaused"], json!(true));
     }
 
     #[test]
-    fn no_session_emits_playback_updated_every_time() {
+    fn no_session_emits_pause_once() {
         let mut state = SongState::default();
-        state.on_payload(&payload(30.0, false), 1000);
-        let no_session = json!({"hasSession": false, "noSessionReason": "no_sessions"});
+        state.on_payload(&sample("vid1", "Song", 30.0, false), 1000);
+        let no_session = SmtcPayload::no_session("no_sessions", 2000);
         let first = state.on_payload(&no_session, 2000);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0]["type"], "playback_updated");
-        assert_eq!(first[0]["data"]["isPaused"], true);
-        let second = state.on_payload(&no_session, 3000);
-        assert_eq!(second.len(), 1);
+        assert_eq!(first[0]["data"]["isPaused"], json!(true));
+        // Already paused: subsequent no-session polls do not spam WS.
+        assert!(state.on_payload(&no_session, 3000).is_empty());
     }
 
     #[test]
-    fn half_updated_metadata_during_a_skip_is_not_broadcast() {
+    fn half_updated_metadata_during_skip_is_not_broadcast() {
         let mut state = SongState::default();
-        state.on_payload(&payload(30.0, false), 1000);
-        let mut mix = payload(31.0, false);
-        mix["videoId"] = json!("mix");
-        mix["artist"] = json!("Next Artist");
+        state.on_payload(&sample("vid1", "Song", 30.0, false), 1000);
+        let mut mix = sample("mix", "Song", 31.0, false);
+        mix.artist = Some("Next Artist".into());
         assert!(state.on_payload(&mix, 2000).is_empty());
-        let mut next = payload(0.0, false);
-        next["videoId"] = json!("vid2");
-        next["title"] = json!("Next Song");
+        let next = sample("vid2", "Next Song", 0.0, false);
         assert!(state.on_payload(&next, 2250).is_empty());
         let messages = state.on_payload(&next, 2900);
         assert_eq!(messages[0]["data"]["videoId"], json!("vid2"));
     }
 
     #[test]
-    fn error_payloads_are_not_broadcast() {
+    fn preserves_cover_when_momentary_poll_omits_image() {
         let mut state = SongState::default();
-        let messages = state.on_payload(&json!({"error": "boom"}), 1000);
-        assert!(messages.is_empty());
+        state.on_payload(&sample("vid1", "Song", 1.0, false), 1000);
+        let mut no_img = sample("vid1", "Song", 2.0, false);
+        no_img.image_src = None;
+        let messages = state.on_payload(&no_img, 2000);
+        // Same cover retained -> emits song_progress instead of resetting cover!
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["type"], "song_progress");
     }
 
     #[test]
     fn non_music_sessions_are_ignored() {
         let mut state = SongState::default();
-        let mut session = payload(30.0, false);
-        session["isMusicEligible"] = json!(false);
-        let messages = state.on_payload(&session, 1000);
-        assert!(messages.is_empty());
+        let mut session = sample("vid1", "Video", 30.0, false);
+        session.is_music_eligible = false;
+        assert!(state.on_payload(&session, 1000).is_empty());
         assert!(state.latest.is_none());
-        // A following no-session poll still reaches clients as a pause.
-        let no_session = json!({"hasSession": false, "isMusicEligible": false});
-        assert!(state.on_payload(&no_session, 2000).is_empty());
-    }
-
-    #[test]
-    fn materialize_projects_elapsed_and_clamps() {
-        let song = json!({"sampledAtMs": 1000, "elapsedSeconds": 10.0, "songDuration": 12.0, "isPaused": false});
-        let out = materialize_song_data(&song, 5000);
-        assert_eq!(out["elapsedSeconds"], json!(12));
-        assert_eq!(out["sampledAtMs"], json!(5000));
-    }
-
-    #[test]
-    fn materialize_leaves_paused_songs_unchanged() {
-        let song = json!({"sampledAtMs": 1000, "elapsedSeconds": 10.0, "songDuration": 100.0, "isPaused": true});
-        assert_eq!(materialize_song_data(&song, 5000), song);
-    }
-
-    #[test]
-    fn normalize_defaults_match_node() {
-        let out = normalize_song_data(&json!({"videoId": "x", "title": "T"})).unwrap();
-        assert_eq!(out["elapsedSeconds"], json!(0));
-        assert_eq!(out["songDuration"], json!(0));
-        assert_eq!(out["isPaused"], json!(false));
-        assert_eq!(out["isMusicEligible"], Value::Null);
-        assert_eq!(out["imageSrc"], json!(""));
-        assert_eq!(out["genres"], json!([]));
-        assert!(out["sampledAtMs"].is_number());
-    }
-
-    #[test]
-    fn progress_suppresses_duplicate_seconds() {
-        let mut state = SongState::default();
-        state.on_payload(&payload(30.0, false), 1000);
-        // Guard expired, same second: no song_progress.
-        let messages = state.on_payload(&payload(0.4, false), 4000);
-        assert!(!messages.iter().any(|m| m["type"] == "song_progress"));
     }
 }

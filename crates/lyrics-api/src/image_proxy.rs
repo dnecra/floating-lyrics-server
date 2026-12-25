@@ -1,12 +1,13 @@
 //! Image proxy shared by the lyrics servers.
 //!
-//! Bounded in-memory cache with TTL, single-flight de-duplication, stale
-//! fallback when the network fails, and an opt-in private-range guard for the
-//! route layer (`is_private_host`).
+//! Bounded in-memory cache with TTL, zero-copy `Bytes` storage, single-flight
+//! de-duplication, stale fallback when the network fails, and an opt-in
+//! private-range guard (`is_private_host`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use futures::StreamExt;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -35,27 +36,31 @@ impl Default for ImageProxyConfig {
     }
 }
 
-fn env_int_or(name: &str, fallback: i64) -> i64 {
-    match std::env::var(name) {
-        Ok(raw) => lyrics_core::js::js_parse_int(&raw, 10).unwrap_or(fallback),
-        Err(_) => fallback,
-    }
+fn env_i64_or(name: &str, fallback: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .unwrap_or(fallback)
 }
 
 impl ImageProxyConfig {
     pub fn from_env() -> Self {
         let mut config = Self::default();
-        config.cache_ttl_ms = env_int_or("IMAGE_CACHE_TTL_MS", config.cache_ttl_ms);
+        config.cache_ttl_ms = env_i64_or("IMAGE_CACHE_TTL_MS", config.cache_ttl_ms);
         config.max_size_bytes =
-            env_int_or("IMAGE_MAX_SIZE_BYTES", config.max_size_bytes as i64).max(0) as usize;
+            env_i64_or("IMAGE_MAX_SIZE_BYTES", config.max_size_bytes as i64).max(0) as usize;
         config.cache_max_entries =
-            env_int_or("IMAGE_CACHE_MAX_ENTRIES", config.cache_max_entries as i64).max(0) as usize;
-        config.cache_max_memory_bytes =
-            env_int_or("IMAGE_CACHE_MAX_MEMORY_BYTES", config.cache_max_memory_bytes as i64).max(0)
-                as usize;
-        config.cleanup_interval_ms =
-            env_int_or("IMAGE_CACHE_CLEANUP_INTERVAL_MS", config.cleanup_interval_ms as i64).max(0)
-                as u64;
+            env_i64_or("IMAGE_CACHE_MAX_ENTRIES", config.cache_max_entries as i64).max(0) as usize;
+        config.cache_max_memory_bytes = env_i64_or(
+            "IMAGE_CACHE_MAX_MEMORY_BYTES",
+            config.cache_max_memory_bytes as i64,
+        )
+        .max(0) as usize;
+        config.cleanup_interval_ms = env_i64_or(
+            "IMAGE_CACHE_CLEANUP_INTERVAL_MS",
+            config.cleanup_interval_ms as i64,
+        )
+        .max(0) as u64;
         config.block_private_ranges = std::env::var("IMAGE_PROXY_BLOCK_PRIVATE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -66,7 +71,7 @@ impl ImageProxyConfig {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ImageResult {
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub content_type: String,
     pub cached: bool,
     pub stale: bool,
@@ -86,7 +91,7 @@ impl std::fmt::Display for ImageError {
 
 #[derive(Clone)]
 struct CacheEntry {
-    data: Arc<Vec<u8>>,
+    data: Bytes,
     content_type: String,
     timestamp: i64,
 }
@@ -147,7 +152,6 @@ impl ImageProxy {
         }
     }
 
-    /// Periodic cleanup, mirroring the unref'd `setInterval` in Node.
     pub fn spawn_cleanup(self: &Arc<Self>) {
         if self.config.cleanup_interval_ms == 0 {
             return;
@@ -167,7 +171,7 @@ impl ImageProxy {
 
     async fn load_image(&self, url: &str, stale: Option<CacheEntry>) -> Result<ImageResult, ImageError> {
         let stale_result = |entry: &CacheEntry| ImageResult {
-            data: (*entry.data).clone(),
+            data: entry.data.clone(),
             content_type: entry.content_type.clone(),
             cached: true,
             stale: true,
@@ -212,7 +216,7 @@ impl ImageProxy {
             .map(ToString::to_string)
             .unwrap_or_else(|| "image/jpeg".to_string());
 
-        let mut data: Vec<u8> = Vec::new();
+        let mut data = Vec::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
@@ -243,32 +247,31 @@ impl ImageProxy {
             data.extend_from_slice(&chunk);
         }
 
-        let data = Arc::new(data);
+        let data = Bytes::from(data);
         self.cache.lock().insert(
             url.to_string(),
             CacheEntry {
-                data: Arc::clone(&data),
+                data: data.clone(),
                 content_type: content_type.clone(),
                 timestamp: now_ms(),
             },
         );
         self.prune();
         Ok(ImageResult {
-            data: (*data).clone(),
+            data,
             content_type,
             cached: false,
             stale: false,
         })
     }
 
-    /// `fetchImage(imageUrl)`.
     pub async fn fetch_image(&self, url: &str) -> Result<ImageResult, ImageError> {
         let now = now_ms();
         let cached = self.cache.lock().get(url).cloned();
         if let Some(entry) = &cached {
             if now - entry.timestamp < self.config.cache_ttl_ms {
                 return Ok(ImageResult {
-                    data: (*entry.data).clone(),
+                    data: entry.data.clone(),
                     content_type: entry.content_type.clone(),
                     cached: true,
                     stale: false,
