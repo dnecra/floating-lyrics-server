@@ -1,3 +1,5 @@
+@import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@100..900&display=swap');
+
 :root {
 	--bg: #050505;
 	--ink: #ffffff;
@@ -5,46 +7,58 @@
 	--text-bg: rgba(18, 18, 18, 1);
 	--text-bg-inset: 0.15em;
 
+	/* One type scale for the whole lyric block, matching the legacy client:
+	   32px desktop (x2 on 4K), and the responsive mobile formula.
+	   Sub-rows are fractions of the main size. */
 	--lyric-size: 32px;
+	/* Legacy line box: round(round(size * 1.16) * 0.85) ≈ 0.97em (31px at 32px). */
 	--lyric-leading: 0.94;
 	--roma-size: 1em;
 	--tr-size: 0.4em;
 	--subline-gap: 4px;
 
-	--line-inactive-opacity: 0.58;
+	/* Line states. These mirror the values Lyrics.svelte animates toward. */
+	--line-inactive-opacity: 0.72;
 	--line-active-opacity: 1;
 	--line-browsing-opacity: 0.55;
-	--line-inactive-blur: 1.8px;
-
+	--line-inactive-blur: 2px;
+	--line-inactive-brightness: 0.8;
+	--line-active-brightness: 1;
+	/* Weights match the legacy "bold" preset: main 800, translation 600, and
+	   the original non-Latin row under its romaji at 200. */
 	--line-weight: 800;
 	--line-translation-weight: 600;
 	--line-original-weight: 200;
-	--line-gap: 8px;
+	--line-gap: 8px; /* legacy --lyrics-line-gap, scaled by zoom */
 
 	color-scheme: dark;
 }
 
+/* Legacy 4K UI scale doubles the base lyric size. */
 @media (min-width: 3840px), (min-height: 2160px) {
 	:root {
 		--lyric-size: 64px;
 	}
 }
 
+/* Legacy mobile sizing (<= 767px): clamp(16, min(vw*0.09, vh*0.12) - 8, 48) + 16 + 4. */
 @media (max-width: 767px) {
 	:root {
 		--lyric-size: calc(clamp(16px, min(9vw, 12vh) - 8px, 48px) + 20px);
 	}
 }
 
+/* registered, so a new song's lyric colours fade in like the ambient background */
 @property --ink { syntax: '<color>'; inherits: true; initial-value: #ffffff; }
 @property --ink-bright { syntax: '<color>'; inherits: true; initial-value: #ffffff; }
 @property --text-bg { syntax: '<color>'; inherits: true; initial-value: #121212; }
 
 * { box-sizing: border-box; margin: 0; }
 html, body { height: 100%; overflow: hidden; }
-html { background: var(--bg); }
+html { background: var(--bg); } /* not on body: it would cover the ambient layer */
+/* The Tauri overlay floats over the desktop with no ambient layer: no backdrop at all.
+   `color-scheme: normal` keeps the UA from painting its dark base behind a transparent page. */
 html.embedded { background: transparent; color-scheme: normal; }
-
 body {
 	color: var(--ink);
 	font-family: 'Inter Tight Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -54,49 +68,44 @@ body {
 	-webkit-user-select: none;
 	opacity: 1;
 	visibility: visible;
-	transition: opacity 1100ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+	transition: opacity 1400ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
 }
 
+/* Fade the complete page, including the ambient background, without stopping playback.
+   Both directions are slow and soft. */
 body.lyrics-window-hidden {
 	opacity: 0;
 	visibility: hidden;
 	pointer-events: none;
-	transition: opacity 1100ms cubic-bezier(0.45, 0, 0.55, 1), visibility 0s linear 1100ms;
+	transition: opacity 1400ms cubic-bezier(0.45, 0, 0.55, 1), visibility 0s linear 1400ms;
 }
 
 @media (prefers-reduced-motion: reduce) {
 	body,
 	body.lyrics-window-hidden { transition-duration: 1ms; }
 }
-
-/* ---- layout ---------------------------------------------------------- */
+/* ---- layout ----------------------------------------------------------
+   .window is a two-row grid: lyrics on top; song info and controls share the bottom cell. */
 .window {
-	--dock-h: clamp(30px, 1.6vw, 40px);
+	--dock-h: clamp(30px, 1.6vw, 40px); /* song info, cover and buttons */
 	position: relative; height: 100%; overflow: hidden; color: var(--ink); text-align: center;
 	display: grid; grid-template: minmax(0, 1fr) var(--dock-h) / minmax(0, 1fr);
 	row-gap: 8px; padding: 21px;
-	transition: --ink 1.4s ease, --ink-bright 1.4s ease, --text-bg 1.4s ease;
+	transition: --ink 2s ease, --ink-bright 2s ease, --text-bg 2s ease;
 }
 .window[data-pos='left'] { text-align: left; }
 .window[data-pos='right'] { text-align: right; }
 
-.window > .deck {
-	grid-area: 1 / 1;
-	display: grid;
-	grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-	min-height: 0;
-	transition: opacity 0.3s ease, visibility 0s;
-}
-.window > .deck.paused {
-	opacity: 0;
-	visibility: hidden;
-	transition: opacity 0.18s ease-out, visibility 0s 0.18s;
-}
+/* the lyric column, and the width guide laid exactly over it. Each song's column sits in a
+   .deck; during a song change two decks overlap in the same cell. */
+.window > .deck { grid-area: 1 / 1; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-height: 0; }
+/* paused: the lyrics leave at once (quick fade, no grace period) and ease back on resume */
+.window > .deck { transition: opacity 0.35s ease, visibility 0s; }
+.window > .deck.paused { opacity: 0; visibility: hidden; transition: opacity 0.18s ease-out, visibility 0s 0.18s; }
 @media (prefers-reduced-motion: reduce) {
 	.window > .deck,
 	.window > .deck.paused { transition: none; }
 }
-
 .deck > .lyric-container,
 .window > .width-guide {
 	grid-area: 1 / 1; position: relative; justify-self: center;
@@ -104,195 +113,146 @@ body.lyrics-window-hidden {
 }
 .window[data-pos='left'] :is(.lyric-container, .width-guide) { justify-self: start; }
 .window[data-pos='right'] :is(.lyric-container, .width-guide) { justify-self: end; }
+/* lines never paint above or below the column; sideways stays open so glows are not cut */
+.lyric-container { touch-action: none; overflow-x: visible; overflow-y: clip; }
+.lyric-container:has(> .lyric-region.solo) { overflow: visible; mask-image: none; }
+/* Keep a new lyric deck completely unpainted until song info has finished appearing. */
+.lyric-container.waiting .lyric-region { opacity: 0; visibility: hidden; }
+.window > .width-guide { align-self: end; height: 72vh; max-height: 100%; }
 
-/* Static percentage mask: zero main-thread mask repaints during scrolling. */
+/* feathered top and bottom around the three lines (positions set by Lyrics.svelte) */
+@property --feather-a { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --feather-b { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --feather-c { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --feather-d { syntax: '<length>'; inherits: false; initial-value: 0px; }
 .lyric-container {
-	touch-action: none;
-	overflow-x: visible;
-	overflow-y: clip;
-	mask-image: linear-gradient(
-		to bottom,
-		transparent 0%,
-		rgba(0, 0, 0, 0.35) 14%,
-		#000 32%,
-		#000 84%,
-		rgba(0, 0, 0, 0.4) 94%,
-		transparent 100%
-	);
+	mask-image: linear-gradient(to bottom,
+		transparent var(--feather-a), rgba(0, 0, 0, 0.4) calc(var(--feather-a) + var(--feather-tail, 0px)), #000 var(--feather-b),
+		#000 var(--feather-c), rgba(0, 0, 0, 0.4) calc(var(--feather-d) - var(--feather-tail, 0px)), transparent var(--feather-d));
+	/* tiled sideways and unclipped, so glows that spill past the column are not cut */
 	mask-repeat: repeat-x;
 	mask-clip: no-clip;
 }
-.window[data-pos='middle'] .lyric-container {
-	mask-image: linear-gradient(
-		to bottom,
-		transparent 0%,
-		rgba(0, 0, 0, 0.35) 18%,
-		#000 36%,
-		#000 64%,
-		rgba(0, 0, 0, 0.35) 82%,
-		transparent 100%
-	);
+.lyric-container.settled {
+	transition:
+		--feather-a 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+		--feather-b 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+		--feather-c 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+		--feather-d 0.55s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.lyric-container.single {
-	overflow: visible;
-	mask-image: none;
-}
-.lyric-container.waiting .lyric-region {
-	opacity: 0;
-	visibility: hidden;
-}
-.window > .width-guide { align-self: end; height: 72vh; max-height: 100%; }
 
 .window > .song-info,
 .window > .lyric-control { grid-area: 2 / 1; align-self: center; height: var(--dock-h); }
 
-/* ---- lyric region & lines (single compositor transform) -------------- */
-.lyric-region {
-	position: relative;
-	will-change: transform;
-	transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.32s ease;
-}
-.lyric-region.snap {
-	transition: none !important;
-}
-.lyric-region.travelling {
-	transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
-}
+/* ---- lyric line ------------------------------------------------------ */
+
+/* Lines sit in normal flow, so they can never overlap. Lyrics.svelte moves them
+   with a `y` transform only. The block is scaled around the active line when zoom changes. */
+.lyric-region { position: relative; }
 
 .line {
 	font-family: var(--lyric-font, 'Inter Tight Variable'), sans-serif;
 	position: relative;
-	display: flex;
-	flex-direction: column;
-	gap: var(--subline-gap);
 	margin-bottom: max(8px, calc(var(--line-gap) * var(--z, 1)));
+	transform: translateY(600px); opacity: 0;
 	font-size: calc(var(--lyric-size) * var(--z, 1));
 	font-weight: var(--line-weight);
 	line-height: var(--lyric-leading);
-	contain: layout style;
-	opacity: 0;
-	filter: none;
-	transition: opacity 0.38s ease, filter 0.32s ease;
 }
 
-/* Efficient single-pass blur ONLY on the ~2 visible neighbor lines (windowed DOM). */
-.line[data-look='near'] {
-	opacity: var(--line-inactive-opacity);
-	filter: blur(var(--line-inactive-blur));
-	will-change: opacity, filter;
+/* every line is painted; only those around the active one get their own layer */
+.line.near { will-change: transform; }
+.line {
+	display: flex; flex-direction: column; gap: var(--subline-gap);
+	filter: blur(var(--line-inactive-blur)) brightness(var(--line-inactive-brightness));
+	transition: opacity 0.45s ease, filter 0.45s ease;
 }
+/* Lyrics.svelte sets data-look; 'far' lines keep the opacity: 0 above */
+.line[data-look='near'] { opacity: var(--line-inactive-opacity); }
 .line[data-look='active'] {
 	opacity: var(--line-active-opacity);
-	filter: none;
-	will-change: opacity;
+	filter: blur(0px) brightness(var(--line-active-brightness));
+	transition-duration: 0.6s, 0.25s;
 }
-.line[data-look='browsing'] {
-	opacity: var(--line-browsing-opacity);
-	filter: none;
-}
-/* Bypass blur while scrolling/browsing so GPU never re-rasters during motion. */
-.lyric-region.travelling .line {
-	filter: none !important;
-}
-.lyric-container.mode-changing .line {
-	transition: opacity 0.22s ease !important;
-	filter: none !important;
-}
+.line[data-look='browsing'] { opacity: var(--line-browsing-opacity); filter: blur(0px) brightness(0.9); }
+/* during a seek, show the lines scrolling past, unblurred (cheaper to paint) */
+.lyric-region.travelling .line:not([data-look='active']) { filter: blur(0px) brightness(var(--line-inactive-brightness)); }
+.lyric-region.travelling .line[data-look='far'] { opacity: var(--line-inactive-opacity); transition-duration: 0.15s; }
+/* single mode shows one line resting on the bottom edge: no mask or clipping, so nothing
+   under it (descenders, glow, text background) is cut. The new line starts fading in once it has risen a bit. */
+.lyric-container.single { overflow: visible; mask-image: none; }
+.single .line[data-look='active'] { transition-delay: 0s; }
+/* Switching scroll/single layout is a simple fade: no morphing, sliding, or filter animation. */
+.lyric-container.mode-changing .line { transition: opacity 0.24s ease !important; transition-delay: 0s !important; filter: none !important; }
+.lyric-region.entering .line {
+	font-family: var(--lyric-font, 'Inter Tight Variable'), sans-serif; transition-duration: 1.8s; transition-delay: var(--enter-delay, 0s); }
+@media (prefers-reduced-motion: reduce) { .lyric-region .line {
+	font-family: var(--lyric-font, 'Inter Tight Variable'), sans-serif; transition: none; } }
 
-@media (prefers-reduced-motion: reduce) {
-	.lyric-region,
-	.line { transition: none; }
-}
+.text { font-size: calc(1em * var(--fit, 1)); font-weight: inherit; line-height: inherit; text-wrap: balance; }
 
-.text {
-	font-size: 1em;
-	font-weight: inherit;
-	line-height: inherit;
-	text-wrap: balance;
-	overflow-wrap: break-word;
-}
-
+/* romanized + translated rows: italic, sized like the legacy client */
 .sub {
 	display: block;
 	font-style: italic;
 	line-height: 1.11;
-	overflow-wrap: break-word;
-	animation: sub-reveal 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-@keyframes sub-reveal {
-	from { opacity: 0; transform: translateY(4px); }
-	to { opacity: 1; transform: translateY(0); }
-}
-.sub.roma { font-size: var(--roma-size); margin-top: 0; }
+/* romaji is the main row of a romanized line and sits above the original */
+.sub.roma { font-size: calc(var(--roma-size) * var(--fit, 1)); margin-top: 0; }
+/* the original non-Latin text under its romaji: half size, thin */
 .line.romanized .text {
-	font-size: 0.5em;
+	font-size: calc(0.5em * var(--fit, 1));
 	font-weight: var(--line-original-weight);
 	line-height: 1.17;
 }
 .sub.tr {
-	font-size: var(--tr-size);
+	font-size: calc(var(--tr-size) * var(--fit, 1));
 	font-weight: 300;
 	letter-spacing: 0.01em;
 	color: color-mix(in srgb, currentColor 88%, white 12%);
 }
 
-/* ---- word boxes & compositor-only bounce ----------------------------- */
+/* ---- word boxes ------------------------------------------------------ */
+
 .word {
-	display: inline-block;
-	position: relative;
-	isolation: isolate;
-	white-space: nowrap;
+	display: inline-block; position: relative; isolation: isolate; white-space: nowrap;
 	padding: 0 var(--text-bg-inset);
-	transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* word-synced lines: words dim until their timestamp is reached; the fade is kept
+   short and front-loaded so a word lights the moment it is sung */
+.word {
+	transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .word.unsung {
 	opacity: 0.3;
 }
+/* lines not being sung; a little higher, because the whole line is already dimmed */
 .line.unlit .word {
 	opacity: 0.42;
-	transition: opacity 0.75s ease;
+	/* a sung line dims gently; lighting a word up stays quick (.word above) */
+	transition: opacity 0.9s ease;
 }
+/* text background, one box per word */
 .word::before {
-	content: '';
-	position: absolute;
-	inset: 0.04em 0 -0.01em 0;
-	z-index: -1;
-	background: var(--text-bg);
-	border-radius: 0.15em;
-	pointer-events: none;
+	content: ''; position: absolute; inset: 0.04em 0 -0.01em 0; z-index: -1;
+	background: var(--text-bg); border-radius: 0.15em; pointer-events: none;
 }
-
-.word.hop {
-	animation: word-hop 0.85s cubic-bezier(0.22, 1, 0.36, 1) var(--word-delay, 0ms) 1 both;
-}
-.word.hop .glow {
-	animation: word-glow 0.85s ease-out var(--word-delay, 0ms) 1 both;
-}
-@keyframes word-hop {
-	0% { transform: translateY(0); }
-	35% { transform: translateY(-0.28em); }
-	100% { transform: translateY(0); }
-}
-@keyframes word-glow {
-	0% { opacity: 0; }
-	35% { opacity: 0.9; }
-	100% { opacity: 0; }
-}
-
+/* the glow is a still copy of the word; Motion only fades it in and out */
 .glow {
-	position: absolute;
-	inset: 0;
-	padding: inherit;
-	pointer-events: none;
-	opacity: 0;
+	position: absolute; inset: 0; padding: inherit; pointer-events: none; opacity: 0;
 	color: transparent;
-	text-shadow:
-		0 0 0.18em color-mix(in srgb, var(--ink) 90%, transparent),
-		0 0 0.48em color-mix(in srgb, var(--ink) 65%, transparent);
+	text-shadow: 0 0 0.18em color-mix(in srgb, var(--ink) 90%, transparent),
+		0 0 0.5em color-mix(in srgb, var(--ink) 65%, transparent);
 }
 
+/* Japanese and Chinese stay in one box like the legacy client: words are only
+   split on whitespace, so there is no extra glue padding between characters. */
 .sub .word::before { top: 0.05em; bottom: 0.04em; }
+
+/* a word never breaks (Lyrics.svelte shrinks a row whose word is too wide); only scripts
+   written without spaces wrap inside a box */
 .line .word.loose { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+/* syllables of one word: kept together, and drawn as one box */
 .joined { white-space: nowrap; }
 .joined .word:not(:first-child), .joined .word:not(:first-child) .glow { padding-left: 0; }
 .joined .word:not(:last-child), .joined .word:not(:last-child) .glow { padding-right: 0; }
@@ -300,72 +260,72 @@ body.lyrics-window-hidden {
 .joined .word:not(:last-child)::before { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .line .word.note { font-size: 0.5em; }
 
-/* ---- countdown dots (pure CSS compositor animation) ------------------ */
+/* countdown: three small dots cross-fade over the note. They are positioned on top of it, so they never
+   add a row, and they are not words, so they get no text background. */
 .interlude { display: inline-flex; position: relative; }
-.line .interlude .word.note {
-	transition: opacity 0.35s ease 0.12s, transform 0.45s cubic-bezier(0.22, 1, 0.36, 1) 0.12s;
-}
-.line .interlude.counting .word.note {
-	opacity: 0;
-	transform: scale(0.7);
-	transition-delay: 0s, 0s;
-}
+.line .interlude .word.note { transition: opacity 0.4s ease 0.14s, transform 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.14s; }
+.line .interlude.counting .word.note { opacity: 0; transform: scale(0.7); transition-delay: 0s, 0s; }
 .dots {
-	position: absolute;
-	top: 50%;
-	left: 50%;
-	translate: -50% -50%;
-	width: max-content;
-	display: flex;
-	gap: 0.14em;
-	opacity: 0;
-	transform: translateY(0.12em) scale(0.9);
-	transition: opacity 0.4s ease, transform 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+	position: absolute; top: 50%; left: 50%; translate: -50% -50%; width: max-content;
+	display: flex; gap: 0.14em;
+	opacity: 0; transform: translateY(0.12em) scale(0.9); filter: blur(0.06em);
+	transition: opacity 0.5s ease, transform 0.6s cubic-bezier(0.22, 1, 0.36, 1), filter 0.5s ease;
 }
 .window[data-pos='left'] .dots { left: var(--text-bg-inset); translate: 0 -50%; }
 .window[data-pos='right'] .dots { left: auto; right: var(--text-bg-inset); translate: 0 -50%; }
-.interlude.counting .dots { opacity: 1; transform: none; }
-
+.interlude.counting .dots { opacity: 1; transform: none; filter: blur(0); }
+/* each dot fills over its own second: --q (0..1) is written every frame by CountdownDots.svelte,
+   so the row moves smoothly between the clock's once-a-second ticks */
 .dots i {
-	width: 0.16em;
-	height: 0.16em;
-	border-radius: 50%;
-	background: currentColor;
-	opacity: 0.22;
-	transform: scale(0.8);
+	--q: 0;
+	width: 0.16em; height: 0.16em; border-radius: 50%; background: currentColor;
+	opacity: calc(0.22 + 0.78 * var(--q));
+	transform: translateY(calc(-0.04em * var(--q))) scale(calc(0.8 + 0.2 * var(--q)));
+	box-shadow: 0 0 calc(0.12em * var(--q)) currentColor;
 }
-.dots.running i {
-	will-change: opacity, transform;
-	animation: dot-fill 1.1s cubic-bezier(0.45, 0, 0.55, 1) both;
-}
-.dots.paused i {
-	animation-play-state: paused;
-}
-@keyframes dot-fill {
-	from { opacity: 0.22; transform: translateY(0) scale(0.8); }
-	to { opacity: 1; transform: translateY(-0.04em) scale(1); }
-}
-
-.line.spent > * { opacity: 0; transition-duration: 0.5s; transition-timing-function: ease-out; }
-.window[data-bg='none'] .word::before { opacity: 0; }
-.line > * { transition: opacity 0.4s ease; }
-.line.past-blank > * { opacity: 0; transition-duration: 1.8s; }
-
+.interlude.counting .dots i { will-change: opacity, transform; }
+/* the countdown is over: the blank line fades out instead of staying as a line above */
+.line.spent > * { opacity: 0; transition-duration: 0.6s; transition-timing-function: ease-out; }
+/* a seek shows the lines it passes, but not the held one */
+.lyric-region.travelling .line.held[data-look='far'] { opacity: 0; }
 @media (prefers-reduced-motion: reduce) {
-	.word.hop, .word.hop .glow, .sub, .dots.running i { animation: none; }
 	.line .interlude .word.note, .interlude .dots { transform: none; }
+	.dots i { transform: none; }
 }
 
-/* ---- DevTools runtime overrides -------------------------------------- */
+/* text background: off, or the color theme's (set on .window by the page) */
+.window[data-bg='none'] .word::before { opacity: 0; }
+
+/* blank-line cutoff: lines before the latest blank fade out over 2s.
+   On the line's rows, because Lyrics.svelte animates the opacity of .line itself. */
+.line > * { transition: opacity 0.45s ease; }
+.line.past-blank > * { opacity: 0; transition-duration: 2s; }
+
+
+/* DevTools runtime overrides: toggleBlur() and toggleFancy(). */
 html.dev-no-blur .line {
 	filter: none !important;
 }
+
+/* Disable decorative/morphing motion while retaining opacity fades, including
+   Svelte's song-change fade and lyric/word fade transitions. */
 html.dev-no-fancy .ambient-bg i,
-html.dev-no-fancy .ambient-bg .grain,
-html.dev-no-fancy .word.hop,
-html.dev-no-fancy .word.hop .glow {
+html.dev-no-fancy .ambient-bg .grain {
 	animation: none !important;
 }
-html.dev-no-fancy .line { transition-property: opacity !important; }
-html.dev-no-fancy .word { transition-property: opacity !important; }
-html.dev-no-fancy .word .glow { display: none !important; }
+html.dev-no-fancy .lyric-container.settled {
+	transition: none !important;
+}
+html.dev-no-fancy .line {
+	transition-property: opacity !important;
+}
+html.dev-no-fancy .word {
+	transition-property: opacity !important;
+}
+html.dev-no-fancy .word .glow {
+	display: none !important;
+}
+html.dev-no-fancy .lyric-region.entering .line {
+	transition-duration: 0.45s !important;
+	transition-delay: 0s !important;
+}

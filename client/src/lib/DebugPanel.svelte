@@ -57,7 +57,7 @@
 	const fontSize = $derived.by(() => {
 		void now;
 		if (typeof document === 'undefined') return '-';
-		const el = document.querySelector('.lyric-container .line[data-look="active"] .text') ?? document.querySelector('.lyric-container .line .text');
+		const el = document.querySelectorAll('.lyric-container .line')[Math.max(0, server.active)]?.querySelector('.text');
 		const zoom = settings.zoom;
 		return el && zoom ? `${Math.round(parseFloat(getComputedStyle(el).fontSize))}px` : '-';
 	});
@@ -76,7 +76,7 @@
 	// every size on screen, measured from the page
 	function sizes(): [string, string | number][] {
 		if (typeof document === 'undefined') return [];
-		const row = document.querySelector('.lyric-container .line[data-look="active"]') ?? document.querySelector('.lyric-container .line');
+		const row = document.querySelectorAll('.lyric-container .line')[Math.max(0, server.active)];
 		return [
 			['viewport', `${innerWidth} × ${innerHeight} px @${devicePixelRatio}x`],
 			['window padding', style('.window', 'padding-left')],

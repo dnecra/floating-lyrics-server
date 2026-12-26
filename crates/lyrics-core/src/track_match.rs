@@ -365,9 +365,8 @@ pub struct Scored {
     pub item: Value,
     pub confident: bool,
     pub synced: bool,
-    pub sync: crate::matching::LyricSync,
     pub score: f64,
-    pub delta: Option<f64>,
+    delta: Option<f64>,
 }
 
 impl Scored {
@@ -398,7 +397,7 @@ fn strip_timestamps(lrc: &str) -> String {
     tags.replace_all(lrc, "").trim().to_string()
 }
 
-/// Gates and scores one LRCLIB- or lrc.red-shaped record.
+/// Gates and scores one LRCLIB-shaped record.
 pub fn score(query: &TrackQuery, item: &Value) -> Option<Scored> {
     score_reading(query, item).or_else(|| {
         let mut scored = score(query.alternate.as_deref()?, item)?;
@@ -407,63 +406,8 @@ pub fn score(query: &TrackQuery, item: &Value) -> Option<Scored> {
     })
 }
 
-/// Gates and scores metadata only (used before downloading lyrics from lrc.red).
-pub fn score_metadata(query: &TrackQuery, item: &Value) -> Option<Scored> {
-    score_metadata_reading(query, item).or_else(|| {
-        let mut scored = score_metadata(query.alternate.as_deref()?, item)?;
-        scored.confident = false;
-        Some(scored)
-    })
-}
-
-fn score_metadata_reading(query: &TrackQuery, item: &Value) -> Option<Scored> {
-    if crate::text::value_present(item.get("instrumental")) {
-        return None;
-    }
-    let name = ["trackName", "name", "title"]
-        .iter()
-        .map(|k| text_field(item, k))
-        .find(|s| !s.is_empty())?;
-    let artist = text_field(item, "artistName");
-    let delta = query.duration_delta(crate::text::value_f64(item.get("duration")).unwrap_or(0.0));
-    if delta.is_some_and(|d| d > 15.0) {
-        return None;
-    }
-
-    let title_score = query.title_score(name);
-    if title_score < MIN_TITLE {
-        return None;
-    }
-    let mut artist_score = artist_similarity(&query.artists, artist);
-    if artist_score < MIN_ARTIST {
-        let wanted = query.artists.first().map(String::as_str).unwrap_or("");
-        let incomparable = wanted.is_empty() || is_latin(wanted) != is_latin(artist);
-        let exact_cut = delta.is_some_and(|d| d <= CROSS_SCRIPT_TOLERANCE_SECS);
-        if !(incomparable && exact_cut && title_score >= 0.97) {
-            return None;
-        }
-        artist_score = 0.5;
-    }
-
-    let closeness = delta.map_or(0.5, |d| 1.0 - d.min(30.0) / 30.0);
-    let album = !query.album.is_empty()
-        && normalize(&query.album) == normalize(text_field(item, "albumName"));
-    let sync = crate::matching::lyric_sync(item);
-    Some(Scored {
-        confident: title_score >= 0.97 && artist_score >= 0.9,
-        synced: sync.is_synced(),
-        sync,
-        score: title_score * 0.55
-            + artist_score * 0.3
-            + closeness * 0.15
-            + if album { 0.03 } else { 0.0 },
-        item: item.clone(),
-        delta,
-    })
-}
-
 fn score_reading(query: &TrackQuery, item: &Value) -> Option<Scored> {
-    if crate::text::value_present(item.get("instrumental")) {
+    if item.get("instrumental").map(crate::js::js_truthy).unwrap_or(false) {
         return None;
     }
     let name = ["trackName", "name", "title"]
@@ -471,7 +415,7 @@ fn score_reading(query: &TrackQuery, item: &Value) -> Option<Scored> {
         .map(|k| text_field(item, k))
         .find(|s| !s.is_empty())?;
     let artist = text_field(item, "artistName");
-    let delta = query.duration_delta(crate::text::value_f64(item.get("duration")).unwrap_or(0.0));
+    let delta = query.duration_delta(item.get("duration").map(crate::js::js_number).unwrap_or(0.0));
 
     let title_score = query.title_score(name);
     if title_score < MIN_TITLE {
@@ -491,18 +435,10 @@ fn score_reading(query: &TrackQuery, item: &Value) -> Option<Scored> {
 
     let synced_text = text_field(item, "syncedLyrics");
     let plain_text = text_field(item, "plainLyrics");
-    let detected_sync = crate::matching::lyric_sync(item);
-    let synced = delta.map_or(true, |d| d <= SYNC_TOLERANCE_SECS)
-        && (detected_sync.is_synced() || has_timestamps(synced_text));
+    let synced = delta.map_or(true, |d| d <= SYNC_TOLERANCE_SECS) && has_timestamps(synced_text);
     let mut item = item.clone();
     let object = item.as_object_mut()?;
-    let sync = if synced {
-        if detected_sync.is_synced() {
-            detected_sync
-        } else {
-            crate::matching::LyricSync::Line
-        }
-    } else {
+    if !synced {
         if delta.is_some_and(|d| d > PLAIN_TOLERANCE_SECS) {
             return None;
         }
@@ -515,10 +451,8 @@ fn score_reading(query: &TrackQuery, item: &Value) -> Option<Scored> {
             return None;
         }
         object.remove("syncedLyrics");
-        object.remove("wordSyncedLyrics");
         object.insert("plainLyrics".into(), Value::String(plain));
-        crate::matching::LyricSync::None
-    };
+    }
 
     let closeness = delta.map_or(0.5, |d| 1.0 - d.min(30.0) / 30.0);
     let album = !query.album.is_empty()
@@ -526,7 +460,6 @@ fn score_reading(query: &TrackQuery, item: &Value) -> Option<Scored> {
     Some(Scored {
         confident: title_score >= 0.97 && artist_score >= 0.9,
         synced,
-        sync,
         score: title_score * 0.55
             + artist_score * 0.3
             + closeness * 0.15
@@ -536,18 +469,12 @@ fn score_reading(query: &TrackQuery, item: &Value) -> Option<Scored> {
     })
 }
 
-/// Best first: word-synced > line-synced > plain, then confident match, then score, then duration closeness.
+/// Best first: a confident match beats a fuzzy one, then synced beats plain.
 pub fn rank(candidates: &mut [Scored]) {
     candidates.sort_by(|a, b| {
-        a.sync
-            .cmp(&b.sync)
-            .then_with(|| b.confident.cmp(&a.confident))
+        (b.confident, b.synced)
+            .cmp(&(a.confident, a.synced))
             .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| {
-                a.delta
-                    .unwrap_or(f64::INFINITY)
-                    .total_cmp(&b.delta.unwrap_or(f64::INFINITY))
-            })
     });
 }
 

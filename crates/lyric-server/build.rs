@@ -14,12 +14,19 @@ use std::process::Command;
 use std::{env, fs, io};
 
 fn main() {
+    // A path that never exists: Cargo treats it as always changed, so this build
+    // script (and with it the Svelte client build) runs on every cargo invocation.
+    println!("cargo:rerun-if-changed=.client-always-rebuild");
     println!("cargo:rerun-if-env-changed=LYRIC_CLIENT_DIR");
-    println!("cargo:rerun-if-env-changed=LYRIC_SKIP_CLIENT_BUILD");
 
     // rust-embed needs this folder to exist before the crate is compiled.
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dest = out_dir.join("lyric-client");
+    if dest.exists() {
+        fs::remove_dir_all(&dest)
+            .unwrap_or_else(|e| panic!("cannot clear {}: {e}", dest.display()));
+    }
+    fs::create_dir_all(&dest).unwrap();
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let workspace_root = manifest_dir.join("..").join("..");
@@ -30,55 +37,22 @@ fn main() {
         );
     };
 
-    for path in [
-        "src",
-        "static",
-        "public",
-        "index.html",
-        "package.json",
-        "package-lock.json",
-        "vite.config.ts",
-        "tsconfig.json",
-    ] {
+    for path in ["src", "static", "package.json", "package-lock.json", "vite.config.ts", "tsconfig.json"] {
         let p = client_dir.join(path);
         if p.exists() {
             println!("cargo:rerun-if-changed={}", p.display());
         }
     }
 
-    let skip = env::var("LYRIC_SKIP_CLIENT_BUILD")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if skip {
-        fs::create_dir_all(&dest).unwrap();
-        let built = client_dir.join("build");
-        if built.join("lyrics").join("index.html").is_file() {
-            let _ = fs::remove_dir_all(&dest);
-            fs::create_dir_all(&dest).unwrap();
-            copy_dir(&built, &dest).unwrap_or_else(|e| panic!("copying client build failed: {e}"));
-        }
-        return;
-    }
-
-    if dest.exists() {
-        fs::remove_dir_all(&dest)
-            .unwrap_or_else(|e| panic!("cannot clear {}: {e}", dest.display()));
-    }
-    fs::create_dir_all(&dest).unwrap();
-
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
 
     if !client_dir.join("node_modules").is_dir() {
-        let install = if client_dir.join("package-lock.json").is_file() {
-            "ci"
-        } else {
-            "install"
-        };
+        let install = if client_dir.join("package-lock.json").is_file() { "ci" } else { "install" };
         run(npm, &[install, "--no-audit", "--no-fund"], &client_dir);
     }
     run(npm, &["run", "build"], &client_dir);
 
-    // Vite emits to build/lyrics, so build/ is the public dir.
+    // The client's adapter writes to build/lyrics, so build/ is the public dir.
     let built = client_dir.join("build");
     if !built.join("lyrics").join("index.html").is_file() {
         panic!(

@@ -1,9 +1,9 @@
 [package]
 name = "lyrics-api"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.80"
 description = "Shared axum HTTP surface for lyrics: fetch, candidates, exclusions, image proxy"
 
 # Self-contained on purpose: this crate is a path dependency of two separate
@@ -11,8 +11,6 @@ description = "Shared axum HTTP surface for lyrics: fetch, candidates, exclusion
 [dependencies]
 lyrics-core = { path = "../lyrics-core" }
 axum = "0.8"
-bytes = "1"
-serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 indexmap = { version = "2", features = ["serde"] }

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { animate, stagger } from 'motion';
 	import { onMount } from 'svelte';
 	import { clampWidth as limitWidth, WIDTH_DEFAULT, WIDTH_MAX, WIDTH_MIN } from './lyric-limits';
 	import { BACKGROUND_PRESETS, COLOR_THEMES, FONT_WEIGHT_PRESETS, nextInCycle, ROMANIZATION_MODES, LYRIC_FONTS, FONT_FAMILY_NAMES } from './settings.svelte';
@@ -12,13 +13,16 @@
 		place?: Place;
 		colorTheme?: ColorTheme;
 		width?: number;
+		/** Whether the button bar is showing. The page uses it to move the song info out of the way. */
 		visible?: boolean;
+		/** Keeps the bar open regardless of hover (the Alt+Shift+F hold). */
 		forceVisible?: boolean;
 		hasSubs?: boolean;
 		hasWords?: boolean;
 		karaoke?: boolean;
 		lyricAnimation?: LyricAnimation;
 		lyricMode?: LyricMode;
+		/** Changes the font size by this many steps; positive is bigger. */
 		onFontStep?: (steps: number) => void;
 	};
 
@@ -40,10 +44,15 @@
 		onFontStep = () => {}
 	}: Props = $props();
 
+	// Width is a percentage of the stage. The font size limits follow it (see lyric-limits.ts)
+	// unless the wheel has detached the size; changing the width ties it back.
 	const MIN = WIDTH_MIN;
 	const MAX = WIDTH_MAX;
-	const IDLE_TOUCH = 4000;
+	const IDLE_TOUCH = 4000; // touch has no hover: the controls go away after this long without a touch
 	const PLACES: Place[] = ['left', 'middle', 'right'];
+	const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+	const aligns = $derived(place === 'left' ? [1, 1, 1] : place === 'middle' ? [3, 1, 3] : [5, 1, 5]);
 
 	function cyclePlace() {
 		place = PLACES[(PLACES.indexOf(place) + 1) % PLACES.length];
@@ -54,49 +63,43 @@
 
 	let bar: HTMLElement;
 	let dragging = $state(false);
-	let open = $state(false);
+	let open = $state(false); // the controls are up (the width guide follows this)
+	// while a width handle is dragged, the bar hands its spot back to the song info
 	$effect.pre(() => {
 		visible = (open || forceVisible) && !dragging;
 	});
-	let inside = false;
-	let hasFocus = false;
+	let inside = false; // a mouse or pen is somewhere over the page
+	let hasFocus = false; // keyboard focus is on a control
 	let hideTimer: ReturnType<typeof setTimeout> | undefined;
+	let wasShown = false;
+	let reveal = 0; // which button reveal is the latest
 	let drag: { id: number; side: string; left: number; size: number; x: number } | null = null;
 	let frame = 0;
-	const DRAG_STEP = 18;
-	let sizing = $state<{ id: number; y: number } | null>(null);
-
-	// Cache hover region bounds for ~180ms so pointermove does pure arithmetic
-	// instead of forcing 5x getBoundingClientRect() reflows on every pixel moved.
-	type Rect = { left: number; right: number; top: number; bottom: number };
-	let cachedArea: Rect | null = null;
-	let cachedAt = 0;
-	let cachedOpen = false;
-	const invalidateBounds = () => {
-		cachedArea = null;
-		cachedAt = 0;
-	};
+	const DRAG_STEP = 18; // px of vertical drag per font step
+	let sizing = $state<{ id: number; y: number } | null>(null); // the size grip is held
 
 	function show() {
 		clearTimeout(hideTimer);
-		if (!open) invalidateBounds();
 		open = true;
 	}
 	function hideSoon(delay = 350) {
 		clearTimeout(hideTimer);
 		if (inside || hasFocus || drag || sizing) return;
-		hideTimer = setTimeout(() => {
-			open = false;
-			invalidateBounds();
-		}, delay);
+		hideTimer = setTimeout(() => (open = false), delay);
 	}
 
-	const REACH = 24;
-	function computeArea(): Rect | null {
+	// The controls open from the lyric region (where the lyrics rest). Once open, the way
+	// down to the buttons counts too, so the pointer can travel there without losing them.
+	const REACH = 24; // px of slack around the region
+	function overRegion(e: PointerEvent): boolean {
+		if (e.target instanceof Element && e.target.closest('.ctl-item, .edge, .font-rail')) return true;
 		const region = document.querySelector<HTMLElement>('.deck:not([inert]) .lyric-region');
 		const box = region?.getBoundingClientRect();
-		let area: Rect;
+		let area: { left: number; right: number; top: number; bottom: number };
 		if (box && region?.childElementCount) {
+			// The region holds every line of the song, so its own box spans the whole column.
+			// The mover publishes where the lines actually rest, in stage coordinates:
+			// hover there, not over the empty container around it.
 			const stage = region.closest<HTMLElement>('.lyric-container')?.getBoundingClientRect();
 			const top = Number(region.dataset.top);
 			const bottom = Number(region.dataset.bottom);
@@ -105,49 +108,30 @@
 					? { left: box.left, right: box.right, top: stage.top + top, bottom: stage.top + bottom }
 					: { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
 		} else {
+			// no lyrics to hover: the width guide's area stands in, so the controls stay reachable
 			const guide = document.querySelector('.width-guide');
-			if (!guide) return null;
-			const r = guide.getBoundingClientRect();
-			area = { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+			if (!guide) return false;
+			area = guide.getBoundingClientRect();
 		}
+		let { left, right, top, bottom } = area;
 		if (open) {
+			// the size control sits above the lyrics: the way up to it counts too
 			const rail = document.querySelector('.font-rail')?.getBoundingClientRect();
 			if (rail) {
-				area.left = Math.min(area.left, rail.left);
-				area.right = Math.max(area.right, rail.right);
-				area.top = Math.min(area.top, rail.top);
+				left = Math.min(left, rail.left);
+				right = Math.max(right, rail.right);
+				top = Math.min(top, rail.top);
 			}
-			const barRect = bar?.getBoundingClientRect();
-			if (barRect) {
-				area.left = Math.min(area.left, barRect.left);
-				area.right = Math.max(area.right, barRect.right);
-			}
-			area.bottom = window.innerHeight;
+			const items = bar.querySelectorAll('.ctl-item');
+			left = Math.min(left, items[0]?.getBoundingClientRect().left ?? left);
+			right = Math.max(right, items[items.length - 1]?.getBoundingClientRect().right ?? right);
+			bottom = window.innerHeight;
 		}
-		return area;
+		return e.clientX >= left - REACH && e.clientX <= right + REACH && e.clientY >= top - REACH && e.clientY <= bottom + REACH;
 	}
 
-	function overRegion(e: PointerEvent): boolean {
-		if (e.target instanceof Element && e.target.closest('.ctl-item, .edge, .font-rail')) return true;
-		const now = performance.now();
-		if (!cachedArea || cachedOpen !== open || now - cachedAt > 180) {
-			cachedArea = computeArea();
-			cachedAt = now;
-			cachedOpen = open;
-		}
-		if (!cachedArea) return false;
-		const { left, right, top, bottom } = cachedArea;
-		return (
-			e.clientX >= left - REACH &&
-			e.clientX <= right + REACH &&
-			e.clientY >= top - REACH &&
-			e.clientY <= bottom + REACH
-		);
-	}
-
-	let noHoverQuery: MediaQueryList | undefined;
-	const hovers = (e: PointerEvent) =>
-		e.pointerType !== 'touch' && !(noHoverQuery ??= matchMedia('(any-hover: none)')).matches;
+	// (phones and tablets with no mouse attached can still report stray mouse events: ignore them)
+	const hovers = (e: PointerEvent) => e.pointerType !== 'touch' && !matchMedia('(any-hover: none)').matches;
 	function pointerSeen(e: PointerEvent) {
 		if (!hovers(e) || drag || sizing) return;
 		if (overRegion(e)) {
@@ -156,13 +140,14 @@
 		} else if (inside) left();
 	}
 	function pointerGone(e: PointerEvent) {
-		if (!hovers(e) || e.relatedTarget) return;
+		if (!hovers(e) || e.relatedTarget) return; // just moving between things on the page
 		left();
 	}
 	function left() {
 		inside = false;
 		hideSoon();
 	}
+	// a tap brings the controls up for a while
 	function touched(e: PointerEvent) {
 		if (e.pointerType !== 'touch' || !overRegion(e)) return;
 		show();
@@ -175,16 +160,51 @@
 	}
 
 	onMount(() => {
+		// leaving the browser window does not always fire `pointerout` on the window
 		const root = document.documentElement;
 		const leave = (e: PointerEvent) => hovers(e) && left();
 		root.addEventListener('pointerleave', leave);
-		window.addEventListener('resize', invalidateBounds, { passive: true });
 		return () => {
 			root.removeEventListener('pointerleave', leave);
-			window.removeEventListener('resize', invalidateBounds);
 			clearTimeout(hideTimer);
 			cancelAnimationFrame(frame);
 		};
+	});
+
+	// fade the rail in and out, and let the buttons settle in one after another
+	$effect(() => {
+		if (!bar) return;
+		const on = visible;
+		if (calm()) {
+			bar.style.opacity = on ? '1' : '0';
+			wasShown = on;
+			return;
+		}
+		animate(
+			bar,
+			{ opacity: on ? 1 : 0, transform: on ? 'translateY(0px)' : 'translateY(10px)' },
+			{ duration: 0.22, ease: 'easeOut' }
+		);
+		if (on && !wasShown) {
+			const items = [...bar.querySelectorAll<HTMLElement>('.ctl-item')];
+			if (items.length) {
+				const run = ++reveal;
+				animate(
+					items,
+					{ opacity: [0, 1], transform: ['translateY(6px)', 'translateY(0px)'] },
+					{ duration: 0.3, delay: stagger(0.03), ease: 'easeOut' }
+				).finished.then(() => {
+					// Motion leaves its end values behind as inline styles, which beat the CSS for
+					// :hover, :active and :disabled. Hand those back once the reveal is over.
+					if (run !== reveal) return;
+					items.forEach((item) => {
+						item.style.removeProperty('opacity');
+						item.style.removeProperty('transform');
+					});
+				});
+			}
+		}
+		wasShown = on;
 	});
 
 	// Drag an edge of the lyric column sideways. Width is a share of the window's inner width.
@@ -456,13 +476,10 @@
 		align-items: center;
 		gap: 8px;
 		pointer-events: none;
-		opacity: 1;
-		transform: translateY(0);
-		transition: opacity 0.22s ease-out, transform 0.22s ease-out;
 	}
 	.lyric-control[data-pos='left'] { justify-content: flex-start; }
 	.lyric-control[data-pos='right'] { justify-content: flex-end; }
-	.lyric-control[data-visible='false'] { opacity: 0; transform: translateY(10px); }
+	.lyric-control[data-visible='false'] { opacity: 0; }
 	.lyric-control[data-visible='true'] .ctl-item { pointer-events: auto; }
 
 	.ctl-item {

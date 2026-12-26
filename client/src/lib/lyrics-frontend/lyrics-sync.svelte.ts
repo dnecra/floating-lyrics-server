@@ -1,5 +1,5 @@
 import { lyricsToLines } from './lrc';
-import { LYRICS_RETRY_DELAYS_MS, nextTickDelay, resolveActive } from './timing';
+import { LYRICS_RETRY_DELAYS_MS, nextTickDelay, POSITION_SETTLE_MS, resolveActive } from './timing';
 import type { Line, SongData } from './types';
 
 /** A position this far behind our clock (seconds) on pause is stale, not a seek. */
@@ -7,22 +7,30 @@ const PAUSE_STALE_MAX_S = 10;
 
 export type LyricsState = 'idle' | 'loading' | 'ready' | 'missing';
 
+/** Where the current lyrics came from and how the request is doing. */
 export type LyricsFetchInfo = {
 	state: 'idle' | 'pending' | 'done' | 'failed' | 'pushed';
+	/** Provider that served the lyrics (lrc.red, lrclib, ...). */
 	provider: string;
+	/** true: served from the lyrics cache, false: fetched from a provider, null: unknown. */
 	cached: boolean | null;
 	http: string;
 	ms: number | null;
+	/** Retry round after a network/server failure. */
 	retry: number;
 	retryMax: number;
 	candidateOffset: number | null;
 	totalCandidates: number | null;
+	/** A candidate switch is in flight. */
 	candidatePending: boolean;
 	matchedCandidate: string;
+	/** How many alternative lyric versions have been applied for this song. */
 	cycle: number;
+	/** Bumped on every change so the UI can react to (and flash) updates. */
 	revision: number;
 };
 
+/** `lyrics_updated` push payload; candidate selections add the counts. */
 export type LyricsPush = {
 	videoId?: string;
 	lyrics?: unknown;
@@ -49,44 +57,72 @@ const EMPTY_FETCH_INFO: LyricsFetchInfo = {
 };
 
 export type LyricsSyncOptions = {
+	/** Origin of the lyrics API. Defaults to the current page origin. */
 	baseUrl?: () => URL;
+	/** Languages the app excludes from translation, sent on every fetch. */
 	excludedLanguages?: () => string[];
+	/** Called after a song update is applied; `changed` means a new video id. */
 	onSong?: (song: SongData, changed: boolean) => void;
+	/** Debug: HTTP status of the last lyrics fetch. */
 	onFetch?: (status: string) => void;
+	/** Debug: free-form log line. */
 	onLog?: (text: string) => void;
+	/** Debug: timing bookkeeping for the last playback sample. */
 	onSample?: (sampleAgeMs: number | null, driftMs: number | null) => void;
 };
 
 /**
- * Authoritative client playback clock and lyrics state.
- * Because the Rust server (`SongState`) owns SMTC debouncing and stale-position
- * guarding, this clock trusts confirmed song updates immediately without extra settle timers.
+ * Playback clock and lyrics state, shared by the lyrics-server and yt-share
+ * clients. Playback position is interpolated locally from the last server
+ * sample, and the clock sleeps until something on screen can change.
+ *
+ * The owning app keeps its socket, queue, volume and activity handling and
+ * reacts through the `on*` options.
  */
 export class LyricsSync {
+	// `song` and `lines` are only ever replaced, never edited in place, so they skip
+	// Svelte's deep proxy (every line and word timing would otherwise be wrapped).
 	song = $state.raw<SongData | null>(null);
 	elapsed = $state(0);
 	duration = $state(0);
 	paused = $state(true);
 	lines = $state.raw<Line[]>([]);
 	active = $state(-1);
+	/**
+	 * performance.now() of the last song change. A pause right after one is
+	 * usually the gap between two tracks, not a real pause, so the UI waits
+	 * before hiding for it.
+	 */
 	lastSongChangeAt = $state(0);
+	/**
+	 * False from a song change until the position can be trusted: the first progress sample for
+	 * the new song has arrived (or POSITION_SETTLE_MS passed, or playback is paused). The first
+	 * position after a change can be a stale replay; drawing the lyrics at it would put them on
+	 * the wrong line and then scroll across the whole song once the real position turns up.
+	 */
+	positionSettled = $state(false);
 	state = $state<LyricsState>('idle');
+	/** Last fetch/candidate details, for the debug panel and the song-info loader. */
 	fetchInfo = $state<LyricsFetchInfo>({ ...EMPTY_FETCH_INFO });
 
 	#options: LyricsSyncOptions;
 	#clock: ReturnType<typeof setTimeout> | undefined;
 	#baseElapsed = 0;
 	#baseAt = 0;
+	/** An outdated position that came with a pause and was ignored; repeats of it are ignored too. */
 	#stalePause: number | null = null;
 	#forcePosition = false;
 	#fetchKey = '';
 	#fetchId = 0;
 	#fetchController: AbortController | null = null;
 	#candidateController: AbortController | null = null;
+	/** Invalidates an in-flight candidate switch when the song changes. */
 	#candidateId = 0;
+	/** The last lyrics payload, kept so the lines can be rebuilt when the duration turns up late. */
 	#rawLyrics: unknown = null;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#retryCount = 0;
+	#settleTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(options: LyricsSyncOptions = {}) {
 		this.#options = options;
@@ -96,12 +132,22 @@ export class LyricsSync {
 		return (this.song?.videoId ?? '').trim();
 	}
 
+	// ------------------------------------------------------------------
+	// Server messages
+	// ------------------------------------------------------------------
+
+	/** `song_updated` / `playback_updated` payloads. */
 	applySong(data: unknown): void {
 		if (!data || typeof data !== 'object') return;
 		const next = data as SongData;
+		// A non-music media session (a video in a browser, a podcast page, ...)
+		// must not drive the overlay. The server already filters these; an
+		// older server may still push them, so keep the guard the old lyrics
+		// page had.
 		if (next.isMusicEligible === false) return;
 		const videoId = typeof next.videoId === 'string' ? next.videoId.trim() : '';
 		if (!videoId) {
+			// Playback updates without a song only carry pause state.
 			if (this.song && typeof next.isPaused === 'boolean') this.setPaused(next.isPaused);
 			return;
 		}
@@ -109,7 +155,7 @@ export class LyricsSync {
 		const changed = this.song?.videoId !== videoId;
 		if (changed) {
 			this.lastSongChangeAt = performance.now();
-			this.#baseAt = 0;
+			this.#baseAt = 0; // no drift across songs
 			this.#forcePosition = true;
 			this.#stalePause = null;
 			this.#options.onFetch?.('not requested');
@@ -118,11 +164,12 @@ export class LyricsSync {
 			this.active = -1;
 			this.state = 'loading';
 			this.#fetchKey = '';
-			this.#fetchId++;
+			this.#fetchId++; // invalidate any in-flight request for the previous song
 			this.#abortRequests();
 			this.#candidateId++;
 			this.#dropLyricsSource();
 			this.#setFetchInfo({ ...EMPTY_FETCH_INFO, revision: this.fetchInfo.revision + 1 });
+			this.#awaitPosition();
 		}
 		const merged: SongData = { ...(changed ? {} : this.song), ...next, videoId };
 		this.song = merged;
@@ -134,10 +181,13 @@ export class LyricsSync {
 			!!merged.isPaused
 		);
 		this.setPaused(!!merged.isPaused);
-		this.#syncActive(this.elapsed);
+		this.#syncActive(this.elapsed); // a seek while paused must still move the lyrics
+		// paused, no progress samples follow: what we were given is all there is
+		if (changed && merged.isPaused) this.#settlePosition();
 		if (changed) void this.fetchLyrics(merged);
 	}
 
+	/** `song_progress` payloads. */
 	applyProgress(data: unknown): void {
 		if (!data || typeof data !== 'object') return;
 		const progress = data as SongData;
@@ -150,10 +200,24 @@ export class LyricsSync {
 			isPaused
 		);
 		this.setPaused(isPaused);
-		this.#syncActive(this.elapsed);
+		this.#syncActive(this.elapsed); // a seek while paused must still move the lyrics
+		this.#settlePosition(); // a progress sample is a fresh reading: from here the position is real
 	}
 
-	/** Handles `lyrics_updated` pushes (including Option A streamed translations) in place. */
+	/** Starts waiting for a trustworthy position (see `positionSettled`). */
+	#awaitPosition(): void {
+		clearTimeout(this.#settleTimer);
+		this.positionSettled = false;
+		this.#settleTimer = setTimeout(() => this.#settlePosition(), POSITION_SETTLE_MS);
+	}
+
+	#settlePosition(): void {
+		clearTimeout(this.#settleTimer);
+		this.#settleTimer = undefined;
+		this.positionSettled = true;
+	}
+
+	/** `lyrics_updated` push from the server; ignored for another video. */
 	handleLyricsPush(data: LyricsPush | undefined): void {
 		if (!data?.videoId || data.videoId !== this.song?.videoId) return;
 		this.#log('lyrics pushed by server');
@@ -169,13 +233,23 @@ export class LyricsSync {
 		this.setLyrics(data.lyrics);
 	}
 
+	/** Merges a change into the fetch info and bumps its revision. */
 	#setFetchInfo(patch: Partial<LyricsFetchInfo>): void {
 		this.fetchInfo = { ...this.fetchInfo, ...patch, revision: this.fetchInfo.revision + 1 };
 	}
 
+	/**
+	 * Marks a candidate switch that was started outside the page (the wrapper's
+	 * tray action): the song-info loader shows for it exactly like for a
+	 * switch started here.
+	 */
 	markCandidatePending(pending: boolean): void {
 		this.#setFetchInfo({ candidatePending: pending });
 	}
+
+	// ------------------------------------------------------------------
+	// Lyrics
+	// ------------------------------------------------------------------
 
 	async fetchLyrics(song: SongData): Promise<void> {
 		const videoId = song.videoId?.trim() ?? '';
@@ -190,7 +264,7 @@ export class LyricsSync {
 		if (key === this.#fetchKey) return;
 		this.#fetchKey = key;
 		this.#fetchController?.abort();
-		const controller = (this.#fetchController = new AbortController());
+		const controller = this.#fetchController = new AbortController();
 		const request = ++this.#fetchId;
 		this.state = 'loading';
 
@@ -213,9 +287,7 @@ export class LyricsSync {
 		this.#options.onFetch?.('pending');
 		this.#setFetchInfo({ state: 'pending', http: '', ms: null, provider: this.fetchInfo.provider });
 		try {
-			const response = await fetch(url, {
-				signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
-			});
+			const response = await fetch(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) });
 			if (request !== this.#fetchId || controller.signal.aborted) return;
 			const elapsed = Math.round(performance.now() - started);
 			const status = `HTTP ${response.status}, ${elapsed} ms`;
@@ -225,6 +297,7 @@ export class LyricsSync {
 			if (!response.ok) {
 				this.#setFetchInfo({ state: 'failed' });
 				this.state = this.lines.length ? 'ready' : 'missing';
+				// a missing song (404) will not appear by asking again; a struggling server might
 				if (response.status >= 500 || response.status === 429) this.#retryLater(song, request);
 				return;
 			}
@@ -247,12 +320,13 @@ export class LyricsSync {
 			this.#options.onFetch?.(`failed: ${error}`);
 			this.#log(`lyrics failed: ${error}`);
 			this.#setFetchInfo({ state: 'failed' });
-			this.#fetchKey = '';
+			this.#fetchKey = ''; // allow a later retry
 			this.state = this.lines.length ? 'ready' : 'missing';
 			this.#retryLater(song, request);
 		}
 	}
 
+	/** Cycles to the next alternative lyrics version (the candidate list wraps around). */
 	async nextCandidate(): Promise<void> {
 		const song = this.song;
 		const videoId = song?.videoId?.trim() ?? '';
@@ -263,7 +337,7 @@ export class LyricsSync {
 		const offset =
 			total != null && total > 0 ? ((this.fetchInfo.candidateOffset ?? -1) + 1) % total : 0;
 		this.#candidateController?.abort();
-		const controller = (this.#candidateController = new AbortController());
+		const controller = this.#candidateController = new AbortController();
 		const request = ++this.#candidateId;
 		const base =
 			this.#options.baseUrl?.() ??
@@ -285,9 +359,7 @@ export class LyricsSync {
 		this.#setFetchInfo({ state: 'pending', http: '', ms: null, candidatePending: true });
 		this.#options.onFetch?.(`candidate ${offset + 1} pending`);
 		try {
-			const response = await fetch(url, {
-				signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
-			});
+			const response = await fetch(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) });
 			if (request !== this.#candidateId || controller.signal.aborted) return;
 			const elapsed = Math.round(performance.now() - started);
 			this.#options.onFetch?.(`candidate HTTP ${response.status}, ${elapsed} ms`);
@@ -299,6 +371,7 @@ export class LyricsSync {
 				candidateOffset?: number;
 				totalCandidates?: number;
 				matchedCandidate?: string | null;
+				error?: string;
 			} | null;
 			if (request !== this.#candidateId || controller.signal.aborted) return;
 			const ok = response.ok && payload?.success === true;
@@ -322,6 +395,7 @@ export class LyricsSync {
 		}
 	}
 
+	/** Asks again after a network error or a server failure, a few times with growing pauses. */
 	#retryLater(song: SongData, request: number): void {
 		const delay = LYRICS_RETRY_DELAYS_MS[this.#retryCount];
 		if (delay === undefined || this.lines.length) return;
@@ -330,18 +404,20 @@ export class LyricsSync {
 		this.#log(`lyrics retry ${this.#retryCount}/${LYRICS_RETRY_DELAYS_MS.length} in ${delay / 1000} s`);
 		clearTimeout(this.#retryTimer);
 		this.#retryTimer = setTimeout(() => {
+			// the song changed, or lyrics arrived another way (a server push) in the meantime
 			if (request !== this.#fetchId || this.lines.length) return;
 			this.#fetchKey = '';
 			void this.fetchLyrics(song);
 		}, delay);
 	}
 
+	/** Cancels transport as well as invalidating its results. */
 	#abortRequests(): void {
-		this.#fetchController?.abort();
-		this.#candidateController?.abort();
+		this.#fetchController?.abort(); this.#candidateController?.abort();
 		this.#fetchController = this.#candidateController = null;
 	}
 
+	/** Forgets the current lyrics payload and any pending retry. */
 	#dropLyricsSource(): void {
 		this.#rawLyrics = null;
 		this.#retryCount = 0;
@@ -360,30 +436,53 @@ export class LyricsSync {
 		this.lines = lyricsToLines(data, this.duration);
 		this.state = this.lines.length ? 'ready' : 'missing';
 		this.#syncActive(this.elapsed);
-		if (!this.paused) this.#startClock();
+		if (!this.paused) this.#startClock(); // the next line's time may have changed
 	}
 
 	#setDuration(seconds: number): void {
 		const known = this.duration > 0;
 		this.duration = seconds;
+		// lyrics that arrived before the duration did were built without the trailing-blank clamp
 		if (!known && seconds > 0 && this.#rawLyrics) this.#applyLines(this.#rawLyrics);
 	}
 
+	// ------------------------------------------------------------------
+	// Clock
+	// ------------------------------------------------------------------
+
+	/** Drops the current song and its lyrics (for example when the queue empties). */
+	reset(): void {
+		this.song = null;
+		this.lines = [];
+		this.active = -1;
+		this.state = 'idle';
+		this.#fetchKey = '';
+		this.#fetchId++;
+		this.#candidateId++;
+		this.#abortRequests();
+		this.#dropLyricsSource();
+		this.#awaitPosition();
+	}
+
+	/** Explicit page teardown: cancel transport and timers, unlike a transient socket close. */
 	cancelPending(): void {
 		this.#fetchId++;
 		this.#candidateId++;
 		this.#abortRequests();
 		this.#fetchKey = '';
 		clearTimeout(this.#retryTimer);
-		this.#retryTimer = undefined;
+		clearTimeout(this.#settleTimer);
+		this.#retryTimer = this.#settleTimer = undefined;
 		this.#setFetchInfo({ candidatePending: false });
 	}
 
+	/** Called when the socket closes: freeze the clock and show the paused state. */
 	onSocketClosed(): void {
 		this.#stopClock();
 		this.paused = true;
 	}
 
+	/** Timers are slowed down in hidden tabs: catch up when the page is visible again. */
 	wake(): void {
 		if (typeof document !== 'undefined' && !document.hidden && !this.paused) this.#startClock();
 	}
@@ -394,6 +493,8 @@ export class LyricsSync {
 				? Math.max(0, Math.min(5, (Date.now() - sampledAtMs) / 1000))
 				: 0;
 		let next = Math.max(0, (Number.isFinite(elapsed) ? elapsed : 0) + age);
+		// A pause often arrives with the player's last reported position, a little behind our clock.
+		// Following it would scroll the lyrics back (the jiggle), so stay where we are.
 		if (!paused) this.#stalePause = null;
 		else if (!this.paused && this.#baseAt) {
 			const ours = this.#estimate(performance.now());
@@ -404,11 +505,12 @@ export class LyricsSync {
 		} else if (this.#stalePause !== null && Math.abs(next - this.#stalePause) < 0.5) {
 			next = this.#baseElapsed;
 		}
+		// positive drift: our clock was ahead of the server sample
 		const drift = this.#baseAt ? Math.round((this.#estimate(performance.now()) - next) * 1000) : null;
 		this.#options.onSample?.(sampledAtMs > 0 ? Math.round(Date.now() - sampledAtMs) : null, drift);
 		if (drift !== null && Math.abs(drift) > 1000) {
 			this.#forcePosition = true;
-			this.#log(`jump ${drift} ms`);
+			this.#log(`jump ${drift} ms (seek or drift)`);
 		}
 		this.#baseElapsed = next;
 		this.#baseAt = performance.now();
@@ -426,6 +528,7 @@ export class LyricsSync {
 			if (!paused) this.#startClock();
 			return;
 		}
+		// read before the flag flips, so pausing keeps the current position
 		const position = this.#estimate(performance.now());
 		this.paused = paused;
 		if (paused) {
@@ -439,6 +542,7 @@ export class LyricsSync {
 		}
 	}
 
+	// No per-frame loop: sleep until something on screen can change (see nextTickDelay).
 	#tick = (): void => {
 		const value = this.#estimate(performance.now());
 		this.elapsed = value;

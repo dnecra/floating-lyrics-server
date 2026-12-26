@@ -5,13 +5,14 @@
 //! thread, while replay/mock sources make the whole server testable anywhere.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[cfg(windows)]
 pub mod windows;
 
-/// Payload emitted by the media session source (Windows SMTC, replay, or mock).
+/// Payload printed by the C# bridge, in the same camelCase schema.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase")]
 pub struct SmtcPayload {
     pub has_session: bool,
     pub no_session_reason: Option<String>,
@@ -45,15 +46,19 @@ impl SmtcPayload {
             ..Default::default()
         }
     }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
 }
 
-/// A source of media session payloads. `next_payload` blocks until a payload is
+/// A source of bridge payloads. `next_payload` blocks until a payload is
 /// available and returns `None` when the source has ended.
 pub trait MediaSource: Send {
-    fn next_payload(&mut self) -> Option<SmtcPayload>;
+    fn next_payload(&mut self) -> Option<Value>;
 }
 
-/// Replays a recorded NDJSON stream.
+/// Replays a recorded NDJSON stream (the C# helper's stdout).
 pub struct ReplaySource {
     lines: std::collections::VecDeque<String>,
 }
@@ -72,16 +77,18 @@ impl ReplaySource {
 }
 
 impl MediaSource for ReplaySource {
-    fn next_payload(&mut self) -> Option<SmtcPayload> {
+    fn next_payload(&mut self) -> Option<Value> {
         while let Some(line) = self.lines.pop_front() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<SmtcPayload>(trimmed) {
-                Ok(payload) => return Some(payload),
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(value) => return Some(value),
                 Err(error) => {
-                    return Some(SmtcPayload::error(format!("Invalid JSON from replay: {error}")));
+                    return Some(
+                        SmtcPayload::error(format!("Invalid JSON from bridge: {error}")).to_value(),
+                    )
                 }
             }
         }
@@ -92,11 +99,11 @@ impl MediaSource for ReplaySource {
 /// In-memory mock source, used by unit tests.
 #[derive(Default)]
 pub struct MockSource {
-    payloads: std::collections::VecDeque<SmtcPayload>,
+    payloads: std::collections::VecDeque<Value>,
 }
 
 impl MockSource {
-    pub fn new(payloads: Vec<SmtcPayload>) -> Self {
+    pub fn new(payloads: Vec<Value>) -> Self {
         Self {
             payloads: payloads.into(),
         }
@@ -104,24 +111,29 @@ impl MockSource {
 }
 
 impl MediaSource for MockSource {
-    fn next_payload(&mut self) -> Option<SmtcPayload> {
+    fn next_payload(&mut self) -> Option<Value> {
         self.payloads.pop_front()
     }
 }
 
 /// Non-Windows fallback: reports a single empty session.
-#[derive(Default)]
 pub struct StubSource {
     emitted: bool,
 }
 
+impl Default for StubSource {
+    fn default() -> Self {
+        Self { emitted: false }
+    }
+}
+
 impl MediaSource for StubSource {
-    fn next_payload(&mut self) -> Option<SmtcPayload> {
+    fn next_payload(&mut self) -> Option<Value> {
         if self.emitted {
             return None;
         }
         self.emitted = true;
-        Some(SmtcPayload::no_session("no_sessions", now_ms()))
+        Some(SmtcPayload::no_session("no_sessions", now_ms()).to_value())
     }
 }
 
@@ -915,8 +927,8 @@ mod tests {
     #[test]
     fn replay_source_yields_lines() {
         let mut source = ReplaySource::from_ndjson("{\"hasSession\":false}\n\n{\"hasSession\":true}\n");
-        assert!(!source.next_payload().unwrap().has_session);
-        assert!(source.next_payload().unwrap().has_session);
+        assert_eq!(source.next_payload().unwrap()["hasSession"], false);
+        assert_eq!(source.next_payload().unwrap()["hasSession"], true);
         assert!(source.next_payload().is_none());
     }
 }

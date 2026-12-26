@@ -1,18 +1,12 @@
-//! LRC parsing/formatting, cache normalization, and canonical structured `LyricLine` model.
-
-use std::collections::HashMap;
-use std::sync::OnceLock;
+//! LRC parsing/formatting and the lyrics-data normalisation used by every
+//! cache in the Node implementation.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::text::{is_note_or_blank, value_f64, value_present, value_str};
-
-/// Gap between two text lines (ms) above which a mid-gap instrumental blank is injected.
-const GAP_FILL_THRESHOLD_MS: i64 = 20_000;
-/// Offset from the previous line (ms) where an injected blank is placed.
-const BLANK_TARGET_GAP_MS: i64 = 5_000;
+use crate::js;
+use crate::text::js_string_or_empty;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncedLine {
@@ -22,70 +16,20 @@ pub struct SyncedLine {
     pub source_index: usize,
 }
 
-/// One timed word (or whitespace-separated token) from enhanced LRC, in ms.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TimedWord {
-    pub t: i64,
-    pub text: String,
-}
-
-/// Canonical lyric line consumed directly by the Svelte frontend.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LyricLine {
-    pub t: i64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roma: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub words: Option<Vec<TimedWord>>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub blank: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub injected: Option<&'static str>,
-}
-
 fn lrc_line_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\[([0-9]+):([0-9]+)(?:[.:]([0-9]+))?\]([^\r\n\u{2028}\u{2029}]*)$")
+        // JS `.` excludes \r, \n, U+2028 and U+2029.
+        Regex::new(r"\[([0-9]+):([0-9]+)\.([0-9]+)\]([^\r\n\u{2028}\u{2029}]*)")
             .expect("valid LRC regex")
     })
 }
 
 fn word_tag_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"<\s*([0-9]+):([0-9]+)(?:[.:]([0-9]+))?\s*>").expect("valid word tag regex")
+        Regex::new(r"<\s*[0-9]+:[0-9]+(?:\.[0-9]+)?\s*>").expect("valid word tag regex")
     })
-}
-
-fn timed_line_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\[[0-9]+:[0-9]+(?:[.:][0-9]+)?\]").expect("valid timed line regex")
-    })
-}
-
-/// Parses minutes, seconds, and an optional fractional string (`5` -> 500ms, `05` -> 50ms, `123` -> 123ms).
-fn parse_tag_ms(min: &str, sec: &str, frac: Option<&str>) -> Option<i64> {
-    let m: i64 = min.parse().ok()?;
-    let s: i64 = sec.parse().ok()?;
-    let ms: i64 = match frac {
-        Some(f) if !f.is_empty() => {
-            let mut padded = [b'0'; 3];
-            for (slot, byte) in padded.iter_mut().zip(f.bytes().take(3)) {
-                *slot = byte;
-            }
-            std::str::from_utf8(&padded).ok()?.parse().ok()?
-        }
-        _ => 0,
-    };
-    Some((m * 60 + s) * 1000 + ms)
 }
 
 /// Whether `text` carries enhanced-LRC word timestamps (`<mm:ss.xx>`).
@@ -93,7 +37,15 @@ pub fn has_word_sync_tags(text: &str) -> bool {
     word_tag_regex().is_match(text)
 }
 
-/// Whether `text` has at least one timed LRC line (`[mm:ss.xx]` or `[mm:ss]`).
+/// Lenient timed-line detector: unlike the parser it accepts `[mm:ss]` with
+/// no fraction, because other providers emit that form.
+fn timed_line_regex() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[[0-9]+:[0-9]+(?:\.[0-9]+)?\]").expect("valid timed line regex"))
+}
+
+/// Whether `text` has at least one timed LRC line (`[mm:ss.xx]` or
+/// `[mm:ss]`). Plain, untimed lyrics fail this check.
 pub fn has_timed_lines(text: &str) -> bool {
     timed_line_regex().is_match(text)
 }
@@ -106,6 +58,9 @@ pub fn split_word_synced_lrc(text: &str) -> (Option<String>, String) {
     if !regex.is_match(text) {
         return (None, text.to_string());
     }
+    // Tags leave whitespace on both sides of each boundary; keep one separator
+    // so the line-level fallback reads like normal text. Process each line on
+    // its own: trimming across a newline would merge every lyric line into one.
     fn strip_line(line: &str) -> String {
         let regex = word_tag_regex();
         fn push(out: &mut String, chunk: &str) {
@@ -115,7 +70,7 @@ pub fn split_word_synced_lrc(text: &str) -> (Option<String>, String) {
             let boundary = out
                 .chars()
                 .last()
-                .map(char::is_whitespace)
+                .map(|c| c.is_whitespace())
                 .unwrap_or(true);
             out.push_str(if boundary { chunk.trim_start() } else { chunk });
         }
@@ -132,53 +87,7 @@ pub fn split_word_synced_lrc(text: &str) -> (Option<String>, String) {
     (Some(text.to_string()), line_level)
 }
 
-/// Splits one enhanced-LRC line body into plain text and per-word timestamps.
-fn split_word_tags(source: &str, line_ms: i64) -> (String, Vec<TimedWord>) {
-    if !source.contains('<') {
-        return (source.to_string(), Vec::new());
-    }
-    let regex = word_tag_regex();
-    let mut words = Vec::new();
-    let mut text = String::with_capacity(source.len());
-    let mut cursor = 0usize;
-    let mut time = line_ms;
-
-    let mut push = |chunk: &str, at: i64| {
-        if chunk.is_empty() {
-            return;
-        }
-        let value = if text.is_empty() || text.chars().last().is_some_and(char::is_whitespace) {
-            chunk.trim_start()
-        } else {
-            chunk
-        };
-        if value.is_empty() {
-            return;
-        }
-        text.push_str(value);
-        words.push(TimedWord {
-            t: at,
-            text: value.to_string(),
-        });
-    };
-
-    for caps in regex.captures_iter(source) {
-        let m = caps.get(0).unwrap();
-        push(&source[cursor..m.start()], time);
-        if let Some(next_ms) = parse_tag_ms(
-            caps.get(1).map_or("0", |g| g.as_str()),
-            caps.get(2).map_or("0", |g| g.as_str()),
-            caps.get(3).map(|g| g.as_str()),
-        ) {
-            time = next_ms;
-        }
-        cursor = m.end();
-    }
-    push(&source[cursor..], time);
-    (text, words)
-}
-
-/// Parses synced LRC text or `{time, text, sourceIndex}[]` into [`SyncedLine`]s.
+/// `parseSyncedLyricsForRomanization(source)`.
 pub fn parse_synced_lyrics_for_romanization(source: Option<&Value>) -> Vec<SyncedLine> {
     let Some(source) = source else {
         return Vec::new();
@@ -188,13 +97,27 @@ pub fn parse_synced_lyrics_for_romanization(source: Option<&Value>) -> Vec<Synce
             .iter()
             .enumerate()
             .map(|(index, item)| {
-                let text = value_str(item.get("text"));
-                let incoming_blank =
-                    value_present(item.get("isEmpty")) || value_present(item.get("isSourceBlank"));
-                let is_blank = incoming_blank || text.trim().is_empty();
-                let time = value_f64(item.get("time")).unwrap_or(0.0);
-                let source_index = value_f64(item.get("sourceIndex"))
-                    .map(|n| n.max(0.0) as usize)
+                let text = js_string_or_empty(item.get("text"));
+                let trimmed = text.trim();
+                let incoming_blank = item
+                    .get("isEmpty")
+                    .map(js::js_truthy)
+                    .unwrap_or(false)
+                    || item
+                        .get("isSourceBlank")
+                        .map(js::js_truthy)
+                        .unwrap_or(false);
+                let is_blank = incoming_blank || trimmed.is_empty();
+                let time = item
+                    .get("time")
+                    .map(js::js_number)
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(0.0);
+                let source_index = item
+                    .get("sourceIndex")
+                    .map(js::js_number)
+                    .filter(|n| n.is_finite())
+                    .map(|n| n as usize)
                     .unwrap_or(index);
                 SyncedLine {
                     time,
@@ -211,14 +134,14 @@ pub fn parse_synced_lyrics_for_romanization(source: Option<&Value>) -> Vec<Synce
                 .enumerate()
                 .filter_map(|(source_index, line)| {
                     let captures = re.captures(line)?;
-                    let ms = parse_tag_ms(
-                        captures.get(1)?.as_str(),
-                        captures.get(2)?.as_str(),
-                        captures.get(3).map(|m| m.as_str()),
-                    )?;
+                    let min: i64 = captures.get(1)?.as_str().parse().ok()?;
+                    let sec: i64 = captures.get(2)?.as_str().parse().ok()?;
+                    let fraction = captures.get(3)?.as_str();
+                    let ms: i64 = fraction.parse().ok()?;
+                    let divisor = if fraction.len() == 3 { 1000.0 } else { 100.0 };
                     let text = captures.get(4).map(|m| m.as_str()).unwrap_or("");
                     Some(SyncedLine {
-                        time: (ms as f64) / 1000.0,
+                        time: (min * 60) as f64 + sec as f64 + ms as f64 / divisor,
                         is_empty: text.trim().is_empty(),
                         text: text.to_string(),
                         source_index,
@@ -230,231 +153,7 @@ pub fn parse_synced_lyrics_for_romanization(source: Option<&Value>) -> Vec<Synce
     }
 }
 
-struct ParsedLine {
-    t: i64,
-    text: String,
-    source_index: usize,
-    words: Vec<TimedWord>,
-}
-
-fn parse_lrc_detailed(source: &str) -> Vec<ParsedLine> {
-    let re = lrc_line_regex();
-    source
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .enumerate()
-        .filter_map(|(source_index, raw)| {
-            let caps = re.captures(raw)?;
-            let t = parse_tag_ms(
-                caps.get(1)?.as_str(),
-                caps.get(2)?.as_str(),
-                caps.get(3).map(|m| m.as_str()),
-            )?;
-            let body = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-            let (text, words) = split_word_tags(body, t);
-            Some(ParsedLine {
-                t,
-                text: text.trim().to_string(),
-                source_index,
-                words,
-            })
-        })
-        .collect()
-}
-
-fn parse_assist_maps(value: Option<&Value>) -> (HashMap<usize, String>, HashMap<i64, String>) {
-    let mut by_source = HashMap::new();
-    let mut by_time = HashMap::new();
-    let Some(value) = value else {
-        return (by_source, by_time);
-    };
-    match value {
-        Value::String(text) => {
-            for line in parse_lrc_detailed(text) {
-                if !line.text.is_empty() {
-                    by_source.insert(line.source_index, line.text.clone());
-                    by_time.insert(line.t, line.text);
-                }
-            }
-        }
-        Value::Array(entries) => {
-            for entry in entries {
-                let Some(text) = entry.get("text").and_then(Value::as_str) else {
-                    continue;
-                };
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let t_ms = value_f64(entry.get("time"))
-                    .map(|s| (s * 1000.0).round() as i64)
-                    .or_else(|| entry.get("t").and_then(Value::as_i64));
-                if let Some(idx) = entry
-                    .get("sourceIndex")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                {
-                    by_source.insert(idx, trimmed.to_string());
-                }
-                if let Some(ms) = t_ms {
-                    by_time.insert(ms, trimmed.to_string());
-                }
-            }
-        }
-        _ => {}
-    }
-    (by_source, by_time)
-}
-
-/// Builds the canonical structured `LyricLine` array (sorted, assist-merged,
-/// blank-collapsed, and instrumental-gap-injected) so the frontend does zero LRC parsing.
-pub fn build_structured_lines(data: &Value, duration_seconds: f64) -> Vec<LyricLine> {
-    let Some(obj) = data.as_object() else {
-        return Vec::new();
-    };
-    let word_src = ["wordSyncedLyrics", "wordSyncLyrics", "wordSynced"]
-        .iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
-        .filter(|s| !s.trim().is_empty());
-    let line_src = ["syncedLyrics", "syncLyrics", "synced"]
-        .iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
-        .filter(|s| !s.trim().is_empty());
-
-    let mut main = word_src.map(parse_lrc_detailed).unwrap_or_default();
-    if main.is_empty() {
-        main = line_src.map(parse_lrc_detailed).unwrap_or_default();
-    }
-    if main.is_empty() {
-        return Vec::new();
-    }
-
-    let (roma_by_src, roma_by_time) =
-        parse_assist_maps(obj.get("romanizedSyncedLyrics").or_else(|| obj.get("romanizedLyrics")));
-    let (tr_by_src, tr_by_time) =
-        parse_assist_maps(obj.get("translatedSyncedLyrics").or_else(|| obj.get("translatedLines")));
-
-    main.sort_by_key(|line| line.t);
-
-    let mut mapped: Vec<LyricLine> = main
-        .into_iter()
-        .map(|line| {
-            let roma = roma_by_src
-                .get(&line.source_index)
-                .or_else(|| roma_by_time.get(&line.t))
-                .filter(|r| !r.is_empty() && r.as_str() != line.text)
-                .cloned();
-            let tr = tr_by_src
-                .get(&line.source_index)
-                .or_else(|| tr_by_time.get(&line.t))
-                .filter(|t| {
-                    !t.is_empty()
-                        && t.as_str() != line.text
-                        && roma.as_deref() != Some(t.as_str())
-                })
-                .cloned();
-            let blank = is_note_or_blank(&line.text);
-            LyricLine {
-                t: line.t,
-                text: line.text,
-                roma,
-                tr,
-                words: (!line.words.is_empty()).then_some(line.words),
-                blank,
-                injected: None,
-            }
-        })
-        .collect();
-
-    // Collapse consecutive blank lines; a leading blank starts at 0.
-    let mut collapsed: Vec<LyricLine> = Vec::with_capacity(mapped.len());
-    for line in mapped.drain(..) {
-        if line.blank && collapsed.last().is_some_and(|prev| prev.blank) {
-            continue;
-        }
-        collapsed.push(line);
-    }
-    if let Some(first) = collapsed.first_mut() {
-        if first.blank && first.t > 0 {
-            first.t = 0;
-        }
-    }
-    if collapsed.is_empty() {
-        return collapsed;
-    }
-
-    // Inject leading, mid-gap (> 20s), and trailing instrumental blanks.
-    let mut out = Vec::with_capacity(collapsed.len() + 4);
-    if !collapsed[0].blank && collapsed[0].t > 0 {
-        out.push(LyricLine {
-            t: 0,
-            text: String::new(),
-            roma: None,
-            tr: None,
-            words: None,
-            blank: true,
-            injected: Some("leading"),
-        });
-    }
-    for i in 0..collapsed.len() {
-        let cur_t = collapsed[i].t;
-        let cur_blank = collapsed[i].blank;
-        let next_info = collapsed.get(i + 1).map(|n| (n.t, n.blank));
-        out.push(collapsed[i].clone());
-        if let Some((next_t, next_blank)) = next_info {
-            if !cur_blank && !next_blank && next_t - cur_t > GAP_FILL_THRESHOLD_MS {
-                let blank_t = cur_t + BLANK_TARGET_GAP_MS;
-                if blank_t < next_t {
-                    out.push(LyricLine {
-                        t: blank_t,
-                        text: String::new(),
-                        roma: None,
-                        tr: None,
-                        words: None,
-                        blank: true,
-                        injected: Some("mid"),
-                    });
-                }
-            }
-        }
-    }
-    if let Some(last) = collapsed.last() {
-        if !last.blank {
-            let limit = if duration_seconds.is_finite() && duration_seconds > 0.0 {
-                (duration_seconds * 1000.0).round() as i64
-            } else {
-                0
-            };
-            let mut trailing = last.t + BLANK_TARGET_GAP_MS;
-            if limit > 0 && trailing > limit {
-                trailing = (limit - 50).max(0);
-            }
-            out.push(LyricLine {
-                t: trailing,
-                text: String::new(),
-                roma: None,
-                tr: None,
-                words: None,
-                blank: true,
-                injected: Some("trailing"),
-            });
-        }
-    }
-    out
-}
-
-/// Attaches the canonical `lines` array onto a lyrics response JSON object.
-pub fn attach_structured_lines(mut data: Value, duration_seconds: f64) -> Value {
-    let lines = build_structured_lines(&data, duration_seconds);
-    if let Some(obj) = data.as_object_mut() {
-        if let Ok(value) = serde_json::to_value(&lines) {
-            obj.insert("lines".into(), value);
-        }
-    }
-    data
-}
-
-/// Normalises CRLF/CR to LF.
+/// Normalises CRLF to LF, mirroring `normalizeLineBreaks`.
 pub fn normalize_line_breaks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -471,11 +170,11 @@ pub fn normalize_line_breaks(text: &str) -> String {
     out
 }
 
-/// Strips trailing whitespace on every line.
+/// Strips trailing whitespace on every line, mirroring `normalizeWrappedText`.
 pub fn normalize_wrapped_text(text: &str) -> String {
     normalize_line_breaks(text)
         .split('\n')
-        .map(|line| line.trim_end_matches(char::is_whitespace))
+        .map(|line| line.trim_end_matches(|c: char| c.is_whitespace()))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -484,36 +183,40 @@ fn nested<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_object().and_then(|o| o.get(key))
 }
 
-fn first_present<'a>(values: &[Option<&'a Value>]) -> Option<&'a Value> {
+/// JS `a || b || c` over optional fields.
+fn first_truthy<'a>(values: &[Option<&'a Value>]) -> Option<&'a Value> {
     values
         .iter()
         .flatten()
         .copied()
-        .find(|v| value_present(Some(v)))
+        .find(|v| js::js_truthy(v))
 }
 
 fn pad2(value: i64) -> String {
     format!("{value:02}")
 }
 
-/// Normalises a lyrics payload to canonical cache keys (`syncedLyrics`, `wordSyncedLyrics`, `plainLyrics`, `provider`).
+/// `normalizeLyricsDataForCache(data)`.
 pub fn normalize_lyrics_data_for_cache(data: &Value) -> Value {
     if !data.is_object() {
         return data.clone();
     }
     let mut normalized = Map::new();
-    let synced_source = first_present(&[
+    let synced_source = first_truthy(&[
         nested(data, "syncLyrics"),
         nested(data, "syncedLyrics"),
         nested(data, "synced"),
     ]);
-    let explicit_word_sync = first_present(&[
+    let explicit_word_sync = first_truthy(&[
         nested(data, "wordSyncedLyrics"),
         nested(data, "wordSyncLyrics"),
         nested(data, "wordSynced"),
     ])
     .and_then(|value| value.as_str())
     .map(str::to_string);
+    // Enhanced LRC stored under syncedLyrics still carries word timings: keep
+    // them as wordSyncedLyrics and store the stripped text as the line-level
+    // fallback, so the cache never loses word sync.
     let mut derived_word_sync: Option<String> = None;
 
     match synced_source {
@@ -521,9 +224,13 @@ pub fn normalize_lyrics_data_for_cache(data: &Value) -> Value {
             let lrc_lines: Vec<String> = lines
                 .iter()
                 .map(|line| {
-                    let safe_time = value_f64(nested(line, "time")).unwrap_or(0.0).max(0.0);
-                    let text = value_str(nested(line, "text"));
-                    format_lrc_line(safe_time, &text)
+                    let time = nested(line, "time").map(js::js_number).unwrap_or(f64::NAN);
+                    let safe_time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+                    let min = (safe_time / 60.0).floor() as i64;
+                    let sec = (safe_time % 60.0).floor() as i64;
+                    let hundredths = ((safe_time - safe_time.floor()) * 100.0).floor() as i64;
+                    let text = js_string_or_empty(nested(line, "text"));
+                    format!("[{}:{}.{}] {}", pad2(min), pad2(sec), pad2(hundredths), text)
                 })
                 .collect();
             normalized.insert(
@@ -551,6 +258,8 @@ pub fn normalize_lyrics_data_for_cache(data: &Value) -> Value {
         }
     }
 
+    // Word-synced lyrics imply a line-level fallback: keep one so players
+    // that cannot render word timing still have something to show.
     if !normalized.contains_key("syncedLyrics") {
         let line_sync = normalized
             .get("wordSyncedLyrics")
@@ -563,29 +272,30 @@ pub fn normalize_lyrics_data_for_cache(data: &Value) -> Value {
         }
     }
 
-    let plain = nested(data, "plainLyrics")
-        .and_then(Value::as_str)
-        .filter(|t| !t.trim().is_empty())
-        .map(normalize_wrapped_text)
-        .or_else(|| match nested(data, "plain") {
-            Some(Value::Array(lines)) if !lines.is_empty() => Some(normalize_wrapped_text(
-                &lines
-                    .iter()
-                    .map(|v| value_str(Some(v)))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )),
-            Some(Value::String(text)) if !text.trim().is_empty() => {
-                Some(normalize_wrapped_text(text))
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            nested(data, "lyrics")
-                .and_then(Value::as_str)
-                .filter(|t| !t.trim().is_empty())
-                .map(normalize_wrapped_text)
-        });
+    let plain = if let Some(Value::String(text)) = nested(data, "plainLyrics") {
+        if !text.trim().is_empty() {
+            Some(normalize_wrapped_text(text))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let plain = plain.or_else(|| match nested(data, "plain") {
+        Some(Value::Array(lines)) if !lines.is_empty() => Some(normalize_wrapped_text(
+            &lines
+                .iter()
+                .map(js_string_or_empty_value)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )),
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(normalize_wrapped_text(text)),
+        _ => None,
+    });
+    let plain = plain.or_else(|| match nested(data, "lyrics") {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(normalize_wrapped_text(text)),
+        _ => None,
+    });
     if let Some(plain) = plain {
         normalized.insert("plainLyrics".into(), Value::String(plain));
     }
@@ -602,6 +312,17 @@ pub fn normalize_lyrics_data_for_cache(data: &Value) -> Value {
     Value::Object(normalized)
 }
 
+fn js_string_or_empty_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(_) | Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+/// `sanitizeLyricsCacheData(data)`.
 pub fn sanitize_lyrics_cache_data(data: &Value) -> Value {
     if !data.is_object() {
         return data.clone();
@@ -613,13 +334,13 @@ pub fn sanitize_lyrics_cache_data(data: &Value) -> Value {
         "romanizedSyncLyrics",
         "translatedSyncedLyrics",
         "englishSyncedLyrics",
-        "lines",
     ] {
         copy.remove(key);
     }
     normalize_lyrics_data_for_cache(&Value::Object(copy))
 }
 
+/// Formats a line array back into LRC, as `normalizeLyricsDataForCache` does.
 pub fn format_lrc_line(time: f64, text: &str) -> String {
     let safe_time = if time.is_finite() { time.max(0.0) } else { 0.0 };
     let min = (safe_time / 60.0).floor() as i64;
@@ -634,38 +355,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_lrc_lines_and_pads_fractions_correctly() {
-        let source = json!("[00:12.34] hello\r\nnot a tag\n[01:02.5] world\n[01:10] bare");
+    fn parses_lrc_lines_and_indexes_all_lines() {
+        let source = json!("[00:12.34] hello\r\nnot a tag\n[01:02.5] world");
         let lines = parse_synced_lyrics_for_romanization(Some(&source));
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].time, 12.34);
         assert_eq!(lines[0].source_index, 0);
-        // 1-digit fraction .5 is 500 ms (62.5s), matching LRC spec and frontend.
-        assert_eq!(lines[1].time, 62.5);
+        // 1-digit fraction divides by 100, not 1000.
+        assert_eq!(lines[1].time, 62.05);
         assert_eq!(lines[1].source_index, 2);
-        assert_eq!(lines[2].time, 70.0);
-        assert_eq!(lines[2].source_index, 3);
-    }
-
-    #[test]
-    fn builds_structured_lines_with_words_assists_and_blanks() {
-        let data = json!({
-            "wordSyncedLyrics": "[00:05.00] <00:05.00> Hello <00:05.50> world\n[00:30.00] <00:30.00> Next",
-            "romanizedSyncedLyrics": [{ "time": 5.0, "text": "Haro", "sourceIndex": 0 }],
-            "translatedSyncedLyrics": [{ "time": 5.0, "text": "Hi world", "sourceIndex": 0 }]
-        });
-        let lines = build_structured_lines(&data, 60.0);
-        // Leading blank (0ms), line 0 (5000ms), mid blank (10000ms), line 1 (30000ms), trailing blank (35000ms)
-        assert_eq!(lines.len(), 5);
-        assert!(lines[0].blank && lines[0].t == 0 && lines[0].injected == Some("leading"));
-        assert_eq!(lines[1].t, 5000);
-        assert_eq!(lines[1].text, "Hello world");
-        assert_eq!(lines[1].roma.as_deref(), Some("Haro"));
-        assert_eq!(lines[1].tr.as_deref(), Some("Hi world"));
-        assert_eq!(lines[1].words.as_ref().unwrap().len(), 2);
-        assert!(lines[2].blank && lines[2].t == 10000 && lines[2].injected == Some("mid"));
-        assert_eq!(lines[3].t, 30000);
-        assert!(lines[4].blank && lines[4].t == 35000 && lines[4].injected == Some("trailing"));
     }
 
     #[test]
@@ -682,6 +380,25 @@ mod tests {
     }
 
     #[test]
+    fn word_tag_stripping_never_merges_lines() {
+        let enhanced =
+            "[00:01.00] <00:01.00> hello <00:01.40> world\n[00:02.00] <00:02.00> bye <00:02.40>";
+        let (_, line) = split_word_synced_lrc(enhanced);
+        assert_eq!(
+            normalize_wrapped_text(&line),
+            "[00:01.00] hello world\n[00:02.00] bye"
+        );
+    }
+
+    #[test]
+    fn first_tag_wins_for_multi_tag_lines() {
+        let source = json!("[00:01.00][00:02.00] text");
+        let lines = parse_synced_lyrics_for_romanization(Some(&source));
+        assert_eq!(lines[0].time, 1.0);
+        assert_eq!(lines[0].text, "[00:02.00] text");
+    }
+
+    #[test]
     fn normalizes_arrays_to_lrc_using_floor() {
         let data = json!({ "syncedLyrics": [ { "time": 61.999, "text": "a" } ] });
         let normalized = normalize_lyrics_data_for_cache(&data);
@@ -689,14 +406,64 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_synced_lyrics_keep_word_sync_in_the_cache_json() {
+        let data = json!({
+            "syncedLyrics": "[00:01.00] <00:01.00> hello <00:01.40> world\n[00:02.00] bye"
+        });
+        let normalized = normalize_lyrics_data_for_cache(&data);
+        assert_eq!(
+            normalized["wordSyncedLyrics"],
+            json!("[00:01.00] <00:01.00> hello <00:01.40> world\n[00:02.00] bye")
+        );
+        assert_eq!(
+            normalized["syncedLyrics"],
+            json!("[00:01.00] hello world\n[00:02.00] bye")
+        );
+    }
+
+    #[test]
+    fn explicit_word_sync_wins_over_derived_tags() {
+        let data = json!({
+            "syncedLyrics": "[00:01.00] <00:01.00> a <00:01.50> b",
+            "wordSyncedLyrics": "[00:01.00] <00:01.00> a <00:02.00> b"
+        });
+        let normalized = normalize_lyrics_data_for_cache(&data);
+        assert_eq!(
+            normalized["wordSyncedLyrics"],
+            json!("[00:01.00] <00:01.00> a <00:02.00> b")
+        );
+        assert_eq!(normalized["syncedLyrics"], json!("[00:01.00] a b"));
+    }
+
+    #[test]
+    fn word_only_data_gets_a_line_level_fallback() {
+        let data = json!({
+            "wordSyncedLyrics": "[00:01.00] <00:01.00> hello <00:01.40> world"
+        });
+        let normalized = normalize_lyrics_data_for_cache(&data);
+        assert_eq!(normalized["syncedLyrics"], json!("[00:01.00] hello world"));
+    }
+
+    #[test]
+    fn drops_empty_and_normalizes_provider() {
+        let data = json!({ "plainLyrics": "  ", "provider": " LRCLib " });
+        let normalized = normalize_lyrics_data_for_cache(&data);
+        assert_eq!(normalized, json!({ "provider": "lrclib" }));
+    }
+
+    #[test]
     fn sanitize_removes_derived_fields() {
         let data = json!({
             "syncedLyrics": "[00:01.00] x",
             "romanizedSyncedLyrics": [1],
-            "translatedSyncedLyrics": [2],
-            "lines": []
+            "translatedSyncedLyrics": [2]
         });
         let sanitized = sanitize_lyrics_cache_data(&data);
         assert_eq!(sanitized, json!({ "syncedLyrics": "[00:01.00] x" }));
+    }
+
+    #[test]
+    fn wrapped_text_strips_trailing_spaces_per_line() {
+        assert_eq!(normalize_wrapped_text("a  \r\nb\t\n"), "a\nb\n");
     }
 }

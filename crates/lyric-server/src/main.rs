@@ -9,40 +9,25 @@ mod ws;
 
 use std::sync::Arc;
 
+use serde_json::Value;
 use tokio::sync::broadcast;
 
 use config::Config;
 use lyrics_api::ImageProxy;
+use song_state::{Clock, SongState, SystemClock};
+use state::AppState;
+use static_files::LyricsPage;
+
 use lyrics_core::cache::{CacheNaming, LyricsCache, RomanizationCache, TranslationCache};
+use lyrics_core::js;
+use lyrics_core::lrc::normalize_line_breaks;
 use lyrics_core::lrc_red::LrcRedClient;
 use lyrics_core::lrclib::LrclibClient;
 use lyrics_core::pipeline::Pipeline;
 use lyrics_core::romanization::Romanizer;
 use lyrics_core::translation::TranslateClient;
-use lyrics_smtc::SmtcPayload;
-use song_state::{Clock, SongState, SystemClock};
-use state::AppState;
-use static_files::LyricsPage;
-
-fn init_tracing() {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| {
-        match std::env::var("LOG_LEVEL").ok().as_deref().map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("debug") => "debug,hyper=warn,reqwest=warn".into(),
-            Some(v) if v.eq_ignore_ascii_case("warn") => "warn".into(),
-            Some(v) if v.eq_ignore_ascii_case("error") => "error".into(),
-            Some(v) if v.eq_ignore_ascii_case("off") => "off".into(),
-            _ => "info,hyper=warn,reqwest=warn".into(),
-        }
-    });
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .with_target(false)
-        .compact()
-        .try_init();
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init_tracing();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -52,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Arc::new(Config::from_env());
 
+    // Caches ----------------------------------------------------------------
     let cache_naming = Arc::new(CacheNaming::new());
     let lyrics_cache = Arc::new(LyricsCache::new(
         &config.lyrics_dir,
@@ -70,6 +56,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&cache_naming),
     ));
 
+    // Providers -------------------------------------------------------------
     let romanizer: Arc<dyn Romanizer> = Arc::new(lyrics_romanization::engine());
     let lrc_red = LrcRedClient::new(config.lrc_red_base_url.clone());
     let lrclib = LrclibClient::new(config.lrclib_base_url.clone());
@@ -112,9 +99,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             ("public", config.public_dir.display().to_string()),
             ("lyrics", config.lyrics_dir.display().to_string()),
             (
+                "image",
+                format!(
+                    "ttl={}ms max={}B entries={} memory={}B",
+                    config.image.cache_ttl_ms,
+                    config.image.max_size_bytes,
+                    config.image.cache_max_entries,
+                    config.image.cache_max_memory_bytes
+                ),
+            ),
+            (
                 "romanize",
                 lyrics_romanization::enabled_features().join(", "),
             ),
+            ("cache", "lazy, per-song loading".to_string()),
         ],
     );
 
@@ -140,9 +138,9 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Reads typed SMTC payloads on a dedicated OS thread and feeds `SongState`.
+/// Reads bridge payloads on a dedicated OS thread and feeds the song state.
 fn spawn_smtc_pump(state: Arc<AppState>, source_spec: Option<String>) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SmtcPayload>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     std::thread::Builder::new()
         .name("smtc-source".into())
         .spawn(move || {
@@ -160,16 +158,20 @@ fn spawn_smtc_pump(state: Arc<AppState>, source_spec: Option<String>) {
                 if produced > 0 {
                     attempts = 0;
                 }
+                // Replay/stub sources are finite; the live Windows source is
+                // restarted with the Node bridge's 3s x 2^n backoff (cap 30s).
                 if explicit || cfg!(not(windows)) {
                     return;
                 }
-                let delay =
-                    (3000u64.saturating_mul(2u64.saturating_pow(attempts.min(4)))).min(30_000);
+                let delay = (3000u64.saturating_mul(2u64.saturating_pow(attempts.min(4)))).min(30_000);
                 attempts = attempts.saturating_add(1);
                 lyrics_core::log::log_event(
                     "warn",
                     "SMTC",
-                    &format!("SMTC source ended; reconnecting in {}s", delay / 1000),
+                    &format!(
+                        "SMTC source ended; reconnecting in {}s",
+                        delay / 1000
+                    ),
                 );
                 std::thread::sleep(std::time::Duration::from_millis(delay));
             }
@@ -193,6 +195,8 @@ fn spawn_smtc_pump(state: Arc<AppState>, source_spec: Option<String>) {
     });
 }
 
+/// Human-readable SMTC activity for the console. Logs state transitions and
+/// a slow heartbeat so the server visibly works with no client connected.
 #[derive(Default)]
 struct SmtcActivity {
     last_video_id: Option<String>,
@@ -202,13 +206,18 @@ struct SmtcActivity {
 }
 
 impl SmtcActivity {
-    fn observe(&mut self, payload: &SmtcPayload) {
-        if payload.error.as_deref().is_some_and(|e| !e.is_empty()) {
+    fn observe(&mut self, payload: &Value) {
+        if payload.get("error").map(js::js_truthy).unwrap_or(false) {
+            // The song-state machine already logs the error itself.
             self.last_status_log = lyrics_core::cache::now_ms();
             return;
         }
         let now = lyrics_core::cache::now_ms();
-        if !payload.has_session {
+        let has_session = payload
+            .get("hasSession")
+            .map(js::js_truthy)
+            .unwrap_or(false);
+        if !has_session {
             if self.had_session {
                 self.had_session = false;
                 lyrics_core::log::log_event("warn", "SMTC", "Media session lost");
@@ -219,12 +228,21 @@ impl SmtcActivity {
             return;
         }
 
-        let video_id = payload.video_id.as_deref().unwrap_or("");
-        let title = payload.title.as_deref().unwrap_or("");
-        let artist = payload.artist.as_deref().unwrap_or("");
-        let is_paused = payload.is_paused;
+        let video_id = field_string(payload, "videoId");
+        let title = field_string(payload, "title");
+        let artist = field_string(payload, "artist");
+        let is_paused = payload.get("isPaused").map(js::js_truthy).unwrap_or(false);
+        let elapsed = payload
+            .get("elapsedSeconds")
+            .map(js::js_number)
+            .unwrap_or(0.0);
+        let duration = payload
+            .get("songDuration")
+            .map(js::js_number)
+            .unwrap_or(0.0);
 
-        let track_changed = self.last_video_id.as_deref() != Some(video_id) || !self.had_session;
+        let track_changed = self.last_video_id.as_deref() != Some(video_id.as_str())
+            || !self.had_session;
         let paused_changed = self.last_paused != Some(is_paused);
         let heartbeat = now - self.last_status_log >= 60_000;
 
@@ -234,7 +252,7 @@ impl SmtcActivity {
                 "SMTC",
                 &format!(
                     "Now playing: \"{title}\" by {artist} [{}] ({})",
-                    short_id(video_id),
+                    short_id(&video_id),
                     if is_paused { "paused" } else { "playing" }
                 ),
             );
@@ -249,8 +267,8 @@ impl SmtcActivity {
                 "SMTC",
                 &format!(
                     "Status: \"{title}\" {} / {} ({})",
-                    format_time(payload.elapsed_seconds),
-                    format_time(payload.song_duration),
+                    format_time(elapsed),
+                    format_time(duration),
                     if is_paused { "paused" } else { "playing" }
                 ),
             );
@@ -258,10 +276,18 @@ impl SmtcActivity {
         if track_changed || paused_changed || heartbeat {
             self.last_status_log = now;
         }
-        self.last_video_id = Some(video_id.to_string());
+        self.last_video_id = Some(video_id);
         self.last_paused = Some(is_paused);
         self.had_session = true;
     }
+}
+
+fn field_string(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn short_id(video_id: &str) -> &str {
@@ -278,4 +304,10 @@ fn format_time(seconds: f64) -> String {
     }
     let total = seconds.floor() as u64;
     format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+// Kept for the plain-lyrics normalisation used by future modules.
+#[allow(dead_code)]
+fn normalize_text(text: &str) -> String {
+    normalize_line_breaks(text)
 }

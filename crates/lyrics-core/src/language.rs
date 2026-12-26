@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::js;
 use crate::lrc::{normalize_lyrics_data_for_cache, parse_synced_lyrics_for_romanization};
 use crate::romanization::{is_romanizable_lyrics_data, Romanizer};
 use crate::text::{has_chinese, has_japanese, has_korean, normalize_excluded_language_codes};
@@ -340,6 +341,11 @@ pub fn get_translation_language_meta(
 /// `isEligibleTranslationLine` exposed for the pipeline.
 pub fn non_empty_eligible(text: &str) -> bool {
     is_eligible_translation_line(text)
+}
+
+/// Small helper mirroring JS truthiness of an optional field.
+pub fn optional_truthy(value: Option<&Value>) -> bool {
+    value.map(js::js_truthy).unwrap_or(false)
 }
 
 #[cfg(test)]

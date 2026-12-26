@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use serde_json::Value;
 use sha1::{Digest, Sha1};
 
 use windows::core::Interface;
@@ -66,7 +67,7 @@ const TICKS_PER_SECOND: f64 = 10_000_000.0;
 const COINIT_MULTITHREADED: u32 = 0;
 
 #[link(name = "ole32")]
-unsafe extern "system" {
+extern "system" {
     fn CoInitializeEx(reserved: *const core::ffi::c_void, coinit: u32) -> i32;
 }
 
@@ -197,7 +198,7 @@ pub struct WindowsMediaSource {
     /// so two players claiming playback cannot make the output alternate.
     previous: Option<SessionSnapshot>,
     /// Last payload that carried a session, replayed across a momentary gap.
-    last_payload: Option<(SmtcPayload, Instant)>,
+    last_payload: Option<(Value, Instant)>,
 }
 
 impl WindowsMediaSource {
@@ -333,7 +334,7 @@ impl Default for WindowsMediaSource {
 }
 
 impl MediaSource for WindowsMediaSource {
-    fn next_payload(&mut self) -> Option<SmtcPayload> {
+    fn next_payload(&mut self) -> Option<Value> {
         if !self.initialized {
             initialize_winrt();
             self.initialized = true;
@@ -345,7 +346,9 @@ impl MediaSource for WindowsMediaSource {
                 Ok(manager) => self.manager = Some(manager),
                 Err(message) => {
                     self.next_wake = Some(Instant::now() + ERROR_RETRY_DELAY);
-                    return Some(SmtcPayload::error(format!("RequestAsync failed: {message}")));
+                    return Some(
+                        SmtcPayload::error(format!("RequestAsync failed: {message}")).to_value(),
+                    );
                 }
             }
         }
@@ -368,11 +371,17 @@ impl MediaSource for WindowsMediaSource {
                 }
                 self.attach_observed_session(outcome.observed.as_ref());
                 self.next_wake = Some(Instant::now() + outcome.delay);
-                let payload = outcome.payload;
-                if payload.has_session {
+                let payload = outcome.payload.to_value();
+                if outcome.payload.has_session {
                     self.last_payload = Some((payload.clone(), Instant::now()));
                     return Some(payload);
                 }
+                // A session that vanished for one poll (two players fighting
+                // over the OS "current session", or a track change) must not
+                // read as "playback stopped": repeat the last known payload
+                // for a moment instead. Only while something still plays:
+                // when the player was paused (or closed on pause), the stop
+                // is real and must reach the client at once.
                 if outcome.saw_active_session {
                     if let Some((last, at)) = &self.last_payload {
                         if at.elapsed() < SESSION_GRACE {
@@ -389,7 +398,7 @@ impl MediaSource for WindowsMediaSource {
                 self.next_wake = Some(Instant::now() + IDLE_POLL_INTERVAL);
                 let mut payload = SmtcPayload::error(message);
                 payload.sampled_at_ms = now_ms();
-                Some(payload)
+                Some(payload.to_value())
             }
         }
     }
@@ -926,10 +935,11 @@ mod tests {
         let mut source = WindowsMediaSource::new();
         for _ in 0..2 {
             let mut payload = source.next_payload().expect("windows source never ends");
-            if let Some(image) = payload.image_src.as_mut() {
-                *image = format!("<{} bytes>", image.len());
+            if let Some(image) = payload.get_mut("imageSrc") {
+                let length = image.as_str().map(str::len).unwrap_or(0);
+                *image = Value::String(format!("<{length} bytes>"));
             }
-            println!("{payload:?}");
+            println!("{payload}");
         }
     }
 }
